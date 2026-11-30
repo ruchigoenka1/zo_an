@@ -107,7 +107,7 @@ def calc_actual_duration_merged(group_df):
     total_seconds = sum((iv[1] - iv[0]).total_seconds() for iv in merged)
     return total_seconds / 60.0
 
-def parse_zoom_chat_files(chat_files):
+def parse_zoom_chat_files(chat_files, exclude_emails=None):
     """
     Parses Zoom .txt chat exports (both 'From Name :' and 'From Name To Recipient :' formats)
     as well as structured .csv/.xlsx chat logs.
@@ -115,6 +115,7 @@ def parse_zoom_chat_files(chat_files):
     - Counts `other_messages`: messages that are NOT purely BO/AW/Leap prompt responses.
     """
     records = []
+    exclude_emails_set = set(exclude_emails or [])
     pattern_zoom_header = re.compile(
         r'^\s*(?:\d{4}-\d{2}-\d{2}\s+)?\d{1,2}:\d{2}(?::\d{2})?\s*(?:AM|PM)?\s+From\s+(.+?)(?:\s+To\s+.+?)?\s*:(.*)$',
         re.IGNORECASE
@@ -146,9 +147,13 @@ def parse_zoom_chat_files(chat_files):
             cdf = pd.read_csv(cf) if fname.endswith('.csv') else pd.read_excel(cf)
             cdf.columns = cdf.columns.astype(str).str.strip().str.lower()
             sender_col = next((c for c in cdf.columns if any(k in c for k in ['sender', 'from', 'name', 'user'])), None)
+            email_col = next((c for c in cdf.columns if 'email' in c), None)
             msg_col = next((c for c in cdf.columns if any(k in c for k in ['message', 'chat', 'text', 'content'])), None)
             if sender_col and msg_col:
                 for _, r in cdf.dropna(subset=[sender_col, msg_col]).iterrows():
+                    if email_col and pd.notna(r.get(email_col)):
+                        if str(r[email_col]).strip().lower() in exclude_emails_set:
+                            continue
                     records.append((normalize_name(r[sender_col]), str(r[msg_col]).strip()))
 
     if not records:
@@ -216,7 +221,8 @@ if uploaded_files:
             exclude_list = [e.strip().lower() for e in re.split(r'[,\n]+', exclude_emails_input) if e.strip()]
 
         all_data = []
-        all_raw_data = [] 
+        all_raw_data = []
+        excluded_display_names = set()
         
         for uploaded_file in uploaded_files:
             if uploaded_file.name.endswith('.csv'):
@@ -248,7 +254,10 @@ if uploaded_files:
                 df['User Email'] = "No Email"
                 
             if email_col and exclude_list:
-                df = df[~df['User Email'].isin(exclude_list)]
+                excluded_mask = df['User Email'].isin(exclude_list)
+                # Capture the exact Zoom display names used by excluded email addresses
+                excluded_display_names.update(df.loc[excluded_mask, 'User Name'].dropna().unique())
+                df = df[~excluded_mask]
             
             df['Join Time'] = pd.to_datetime(df[join_col], errors='coerce')
             df['Leave Time'] = pd.to_datetime(df[leave_col], errors='coerce')
@@ -315,14 +324,27 @@ if uploaded_files:
             chat_summary_df = pd.DataFrame()
             has_chat_data = False
             if uploaded_chat_files:
-                chat_summary_df = parse_zoom_chat_files(uploaded_chat_files)
+                chat_summary_df = parse_zoom_chat_files(uploaded_chat_files, exclude_emails=exclude_list)
                 if not chat_summary_df.empty:
-                    excluded_names = {"Team Ashutosh"}
+                    # Combine actual display names mapped from excluded emails + email prefixes + team aliases
+                    excluded_names = {"Team Ashutosh"} | excluded_display_names
                     if exclude_list:
                         for em in exclude_list:
-                            prefix = normalize_name(em.split('@')[0].replace('.', ' ').replace('_', ' '))
-                            excluded_names.add(prefix)
-                    chat_summary_df = chat_summary_df[~chat_summary_df['User Name'].isin(excluded_names)].reset_index(drop=True)
+                            raw_prefix = em.split('@')[0].replace('.', ' ').replace('_', ' ')
+                            alpha_prefix = re.sub(r'\d+', '', raw_prefix)
+                            excluded_names.add(normalize_name(raw_prefix))
+                            if alpha_prefix.strip():
+                                excluded_names.add(normalize_name(alpha_prefix))
+
+                    # Also remove Zoom parentheses aliases e.g. "Ashutosh Goenka (Host)"
+                    def is_excluded_chat_sender(sender_name):
+                        norm = normalize_name(sender_name)
+                        base_name = normalize_name(re.sub(r'\s*\(.*?\)\s*', ' ', norm))
+                        return norm in excluded_names or base_name in excluded_names
+
+                    chat_summary_df = chat_summary_df[
+                        ~chat_summary_df['User Name'].apply(is_excluded_chat_sender)
+                    ].reset_index(drop=True)
                     has_chat_data = not chat_summary_df.empty
 
             # Merge chat metrics into final_matrix (case-insensitive normalized key)
@@ -385,8 +407,6 @@ if uploaded_files:
                 w_start = pd.to_datetime(f"{w_date} {official_start_time.strftime('%H:%M:%S')}")
                 pitch_dt = pd.to_datetime(f"{w_date} {pitch_start_time.strftime('%H:%M:%S')}")
 
-                # Core content window is from official start up to pitching start
-                pre_pitch_mins = max((pitch_dt - w_start).total_seconds() / 60.0, 1.0)
                 total_workshop_mins = max((w_end - w_start).total_seconds() / 60.0, 1.0)
 
                 user_sessions = master_raw_df[
@@ -396,10 +416,8 @@ if uploaded_files:
                 ]
                 merged_blocks = get_merged_intervals(user_sessions)
 
-                # Was the participant present at or after pitching started?
                 stayed_for_pitch = any(end_dt >= pitch_dt for _, end_dt in merged_blocks)
 
-                # Calculate active minutes during the pitching phase (from pitch_dt onwards)
                 pitch_active_secs = 0.0
                 for s_dt, e_dt in merged_blocks:
                     if e_dt > pitch_dt:
@@ -422,7 +440,6 @@ if uploaded_files:
                 'completion_pct'
             ]] = leads_df.apply(evaluate_pitch_attendance, axis=1)
 
-            # Split into participants who stayed into pitching vs. those who dropped off before pitching started
             pitch_audience_df = leads_df[leads_df['stayed_for_pitch']].copy()
             pre_pitch_dropouts_df = leads_df[~leads_df['stayed_for_pitch']].copy()
 
@@ -565,7 +582,6 @@ if uploaded_files:
                     if min_dt >= max_dt:
                         max_dt = min_dt + timedelta(minutes=1)
 
-                    # Default slider position to Pitching Start Time if within range
                     default_cutoff = datetime.combine(selected_date, pitch_start_time)
                     if default_cutoff < min_dt or default_cutoff > max_dt:
                         default_cutoff = min_dt + (max_dt - min_dt) / 2
