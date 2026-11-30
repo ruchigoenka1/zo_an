@@ -253,7 +253,7 @@ if uploaded_files:
             # ----------------- SECTION 3: PARTICIPANT GANTT CHART (COLLAPSIBLE) -----------------
             st.divider()
             with st.expander("Participant Attendance Timeline (Gantt Chart)", expanded=False):
-                st.markdown("Visualizes exact active session blocks for each participant. Slide the time marker to inspect who stayed at or after a specific time.")
+                st.markdown("Visualizes exact active session blocks for each participant. Slide or type a time to inspect who stayed at or after that time.")
 
                 available_dates = sorted(master_raw_df['Workshop Date'].unique())
                 gc1, gc2 = st.columns([1, 2])
@@ -291,15 +291,46 @@ if uploaded_files:
                     if default_cutoff < min_dt or default_cutoff > max_dt:
                         default_cutoff = min_dt + (max_dt - min_dt) / 2
 
-                    cutoff_dt = st.slider(
-                        "Inspect Attendance At / After Time",
-                        min_value=min_dt,
-                        max_value=max_dt,
-                        value=default_cutoff,
-                        step=timedelta(minutes=1),
-                        format="HH:mm",
-                        key="gantt_time_slider"
-                    )
+                    # Initialize or clamp synchronized session state for slider + time input
+                    if st.session_state.get("gantt_active_date") != selected_date:
+                        st.session_state["gantt_active_date"] = selected_date
+                        st.session_state["gantt_time_slider"] = default_cutoff
+                        st.session_state["gantt_time_input"] = default_cutoff.time()
+                    else:
+                        curr_dt = st.session_state.get("gantt_time_slider", default_cutoff)
+                        clamped_dt = max(min_dt, min(max_dt, curr_dt))
+                        st.session_state["gantt_time_slider"] = clamped_dt
+                        st.session_state["gantt_time_input"] = clamped_dt.time()
+
+                    def sync_from_slider():
+                        st.session_state["gantt_time_input"] = st.session_state["gantt_time_slider"].time()
+
+                    def sync_from_input():
+                        typed_t = st.session_state["gantt_time_input"]
+                        combined_dt = datetime.combine(selected_date, typed_t)
+                        clamped_dt = max(min_dt, min(max_dt, combined_dt))
+                        st.session_state["gantt_time_slider"] = clamped_dt
+                        st.session_state["gantt_time_input"] = clamped_dt.time()
+
+                    sc1, sc2 = st.columns([3, 1])
+                    with sc1:
+                        cutoff_dt = st.slider(
+                            "Inspect Attendance At / After Time",
+                            min_value=min_dt,
+                            max_value=max_dt,
+                            step=timedelta(minutes=1),
+                            format="HH:mm",
+                            key="gantt_time_slider",
+                            on_change=sync_from_slider
+                        )
+                    with sc2:
+                        st.time_input(
+                            "Enter Exact Time",
+                            step=timedelta(minutes=1),
+                            key="gantt_time_input",
+                            on_change=sync_from_input
+                        )
+
                     cutoff_ts = pd.Timestamp(cutoff_dt)
 
                     fig_height = max(4, len(ordered_users) * 0.35 + 1.5)
