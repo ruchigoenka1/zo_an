@@ -93,6 +93,30 @@ def calc_actual_duration_merged(group_df):
     total_seconds = sum((iv[1] - iv[0]).total_seconds() for iv in merged)
     return total_seconds / 60.0
 
+def style_chart_transparent(fig, ax):
+    """
+    Matches chart background to the Streamlit page and adapts text/axis colors 
+    so charts remain readable in both Light and Dark themes.
+    """
+    bg_color = st.get_option("theme.backgroundColor")
+    text_color = st.get_option("theme.textColor")
+    
+    if bg_color:
+        fig.patch.set_facecolor(bg_color)
+        ax.set_facecolor(bg_color)
+    else:
+        fig.patch.set_alpha(0.0)
+        ax.set_facecolor("none")
+        
+    fg = text_color if text_color else "#808495"
+    ax.title.set_color(fg)
+    ax.xaxis.label.set_color(fg)
+    ax.yaxis.label.set_color(fg)
+    ax.tick_params(colors=fg)
+    for spine in ax.spines.values():
+        spine.set_edgecolor(fg)
+        spine.set_alpha(0.4)
+
 if uploaded_files:
     try:
         exclude_list = []
@@ -218,79 +242,83 @@ if uploaded_files:
             st.markdown("Shows how long participants actively remained in the session (excluding overlapping devices and breaks).")
             
             fig, ax = plt.subplots(figsize=(10, 4))
-            ax.hist(final_matrix['actual_duration_mins'], bins=20, color='#4CAF50', edgecolor='black')
+            ax.hist(final_matrix['actual_duration_mins'], bins=20, color='#4CAF50', edgecolor='#2E7D32')
             ax.set_title("Histogram of Actual Duration")
             ax.set_xlabel("Minutes Actively Spent in Workshop")
             ax.set_ylabel("Number of Participants")
+            style_chart_transparent(fig, ax)
             st.pyplot(fig)
 
-            # ----------------- SECTION 3: PARTICIPANT GANTT CHART -----------------
+            # ----------------- SECTION 3: PARTICIPANT GANTT CHART (COLLAPSIBLE) -----------------
             st.divider()
-            st.subheader("Participant Attendance Timeline (Gantt Chart)")
-            st.markdown("Visualizes exact active session blocks for each participant (overlapping device sessions are merged; gaps indicate time away).")
+            with st.expander("Participant Attendance Timeline (Gantt Chart)", expanded=False):
+                st.markdown("Visualizes exact active session blocks for each participant (overlapping device sessions are merged; gaps indicate time away).")
 
-            available_dates = sorted(master_raw_df['Workshop Date'].unique())
-            gc1, gc2 = st.columns([1, 2])
-            with gc1:
-                selected_date = st.selectbox("Select Workshop Date", available_dates, key="gantt_date")
-            with gc2:
-                sort_option = st.selectbox(
-                    "Sort Participants By",
-                    ["First Join Time (Earliest First)", "Total Active Duration (Longest First)", "Alphabetical (A-Z)"],
-                    key="gantt_sort"
-                )
+                available_dates = sorted(master_raw_df['Workshop Date'].unique())
+                gc1, gc2 = st.columns([1, 2])
+                with gc1:
+                    selected_date = st.selectbox("Select Workshop Date", available_dates, key="gantt_date")
+                with gc2:
+                    sort_option = st.selectbox(
+                        "Sort Participants By",
+                        ["First Join Time (Earliest First)", "Total Active Duration (Longest First)", "Alphabetical (A-Z)"],
+                        key="gantt_sort"
+                    )
 
-            date_raw_df = master_raw_df[master_raw_df['Workshop Date'] == selected_date]
-            date_summary_df = final_matrix[final_matrix['Workshop Date'] == selected_date].copy()
+                date_raw_df = master_raw_df[master_raw_df['Workshop Date'] == selected_date]
+                date_summary_df = final_matrix[final_matrix['Workshop Date'] == selected_date].copy()
 
-            if sort_option == "First Join Time (Earliest First)":
-                date_summary_df = date_summary_df.sort_values(by=['first_join', 'User Name'], ascending=[False, False])
-            elif sort_option == "Total Active Duration (Longest First)":
-                date_summary_df = date_summary_df.sort_values(by=['actual_duration_mins', 'User Name'], ascending=[True, False])
-            else:
-                date_summary_df = date_summary_df.sort_values(by='User Name', ascending=False)
+                if sort_option == "First Join Time (Earliest First)":
+                    date_summary_df = date_summary_df.sort_values(by=['first_join', 'User Name'], ascending=[False, False])
+                elif sort_option == "Total Active Duration (Longest First)":
+                    date_summary_df = date_summary_df.sort_values(by=['actual_duration_mins', 'User Name'], ascending=[True, False])
+                else:
+                    date_summary_df = date_summary_df.sort_values(by='User Name', ascending=False)
 
-            ordered_users = date_summary_df[['User Name', 'User Email', 'actual_duration_mins']].values.tolist()
+                ordered_users = date_summary_df[['User Name', 'User Email', 'actual_duration_mins']].values.tolist()
 
-            if ordered_users:
-                fig_height = max(4, len(ordered_users) * 0.35 + 1.5)
-                fig_gantt, ax_gantt = plt.subplots(figsize=(12, fig_height))
+                if ordered_users:
+                    fig_height = max(4, len(ordered_users) * 0.35 + 1.5)
+                    fig_gantt, ax_gantt = plt.subplots(figsize=(12, fig_height))
 
-                y_labels = []
-                for idx, (u_name, u_email, u_dur) in enumerate(ordered_users):
-                    user_sessions = date_raw_df[(date_raw_df['User Name'] == u_name) & (date_raw_df['User Email'] == u_email)]
-                    merged_blocks = get_merged_intervals(user_sessions)
+                    y_labels = []
+                    for idx, (u_name, u_email, u_dur) in enumerate(ordered_users):
+                        user_sessions = date_raw_df[(date_raw_df['User Name'] == u_name) & (date_raw_df['User Email'] == u_email)]
+                        merged_blocks = get_merged_intervals(user_sessions)
 
-                    bars = []
-                    for start_dt, end_dt in merged_blocks:
-                        start_num = mdates.date2num(start_dt)
-                        width_num = mdates.date2num(end_dt) - start_num
-                        if width_num <= 0:
-                            width_num = 1 / (24 * 60)  # Minimum 1-minute sliver for visibility
-                        bars.append((start_num, width_num))
+                        bars = []
+                        for start_dt, end_dt in merged_blocks:
+                            start_num = mdates.date2num(start_dt)
+                            width_num = mdates.date2num(end_dt) - start_num
+                            if width_num <= 0:
+                                width_num = 1 / (24 * 60)  # Minimum 1-minute sliver for visibility
+                            bars.append((start_num, width_num))
 
-                    ax_gantt.broken_barh(bars, (idx - 0.35, 0.7), facecolors='#2196F3', edgecolors='#0D47A1', linewidth=0.8)
-                    y_labels.append(f"{u_name} ({int(round(u_dur))}m)")
+                        ax_gantt.broken_barh(bars, (idx - 0.35, 0.7), facecolors='#2196F3', edgecolors='#0D47A1', linewidth=0.8)
+                        y_labels.append(f"{u_name} ({int(round(u_dur))}m)")
 
-                # Official start reference line
-                official_dt = pd.to_datetime(f"{selected_date} {official_start_time.strftime('%H:%M:%S')}")
-                ax_gantt.axvline(mdates.date2num(official_dt), color='#E53935', linestyle='--', linewidth=1.5, label=f"Official Start ({official_start_time.strftime('%H:%M')})")
+                    # Official start reference line
+                    official_dt = pd.to_datetime(f"{selected_date} {official_start_time.strftime('%H:%M:%S')}")
+                    ax_gantt.axvline(mdates.date2num(official_dt), color='#E53935', linestyle='--', linewidth=1.5, label=f"Official Start ({official_start_time.strftime('%H:%M')})")
 
-                ax_gantt.set_yticks(range(len(ordered_users)))
-                ax_gantt.set_yticklabels(y_labels, fontsize=9)
-                ax_gantt.set_ylim(-0.8, len(ordered_users) - 0.2)
+                    ax_gantt.set_yticks(range(len(ordered_users)))
+                    ax_gantt.set_yticklabels(y_labels, fontsize=9)
+                    ax_gantt.set_ylim(-0.8, len(ordered_users) - 0.2)
 
-                ax_gantt.xaxis_date()
-                ax_gantt.xaxis.set_major_formatter(mdates.DateFormatter('%H:%M'))
-                fig_gantt.autofmt_xdate()
+                    ax_gantt.xaxis_date()
+                    ax_gantt.xaxis.set_major_formatter(mdates.DateFormatter('%H:%M'))
+                    fig_gantt.autofmt_xdate()
 
-                ax_gantt.set_xlabel("Time of Day")
-                ax_gantt.set_title(f"Participant Time Spent Timeline — {selected_date}")
-                ax_gantt.grid(axis='x', linestyle=':', alpha=0.6)
-                ax_gantt.legend(loc='upper right')
+                    ax_gantt.set_xlabel("Time of Day")
+                    ax_gantt.set_title(f"Participant Time Spent Timeline — {selected_date}")
+                    ax_gantt.grid(axis='x', linestyle=':', alpha=0.4)
+                    
+                    style_chart_transparent(fig_gantt, ax_gantt)
+                    legend = ax_gantt.legend(loc='upper right', frameon=True)
+                    legend.get_frame().set_alpha(0.2)
 
-                plt.tight_layout()
-                st.pyplot(fig_gantt)
+                    plt.tight_layout()
+                    st.pyplot(fig_gantt)
             
             # ----------------- SECTION 4: PRESENCE FILTER -----------------
             st.divider()
