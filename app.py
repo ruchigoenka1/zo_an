@@ -1,6 +1,6 @@
 import streamlit as st
 import pandas as pd
-from datetime import datetime
+from datetime import datetime, time, timedelta
 import re
 import matplotlib.pyplot as plt
 import matplotlib.dates as mdates
@@ -22,7 +22,8 @@ col1, col2, col3 = st.columns(3)
 with col1:
     uploaded_files = st.file_uploader("Upload Zoom Data", type=['csv', 'xlsx'], accept_multiple_files=True)
 with col2:
-    official_start_time = st.time_input("Official Start Time (Applies to all)", value=pd.to_datetime("10:30").time())
+    # Default workshop starting time set to 10:00 AM
+    official_start_time = st.time_input("Official Start Time (Applies to all)", value=time(10, 0))
 with col3:
     exclude_emails_input = st.text_area(
         "Emails to Exclude (comma or line separated)", 
@@ -53,7 +54,7 @@ def calc_max_simultaneous(group_df):
     
     current_logins = 0
     max_logins = 0
-    for time, event_type in events:
+    for t, event_type in events:
         current_logins += event_type
         if current_logins > max_logins:
             max_logins = current_logins
@@ -252,7 +253,7 @@ if uploaded_files:
             # ----------------- SECTION 3: PARTICIPANT GANTT CHART (COLLAPSIBLE) -----------------
             st.divider()
             with st.expander("Participant Attendance Timeline (Gantt Chart)", expanded=False):
-                st.markdown("Visualizes exact active session blocks for each participant (overlapping device sessions are merged; gaps indicate time away).")
+                st.markdown("Visualizes exact active session blocks for each participant. Slide the time marker to inspect who stayed at or after a specific time.")
 
                 available_dates = sorted(master_raw_df['Workshop Date'].unique())
                 gc1, gc2 = st.columns([1, 2])
@@ -261,45 +262,102 @@ if uploaded_files:
                 with gc2:
                     sort_option = st.selectbox(
                         "Sort Participants By",
-                        ["First Join Time (Earliest First)", "Total Active Duration (Longest First)", "Alphabetical (A-Z)"],
+                        ["Total Active Duration (Longest First)", "First Join Time (Earliest First)", "Alphabetical (A-Z)"],
                         key="gantt_sort"
                     )
 
                 date_raw_df = master_raw_df[master_raw_df['Workshop Date'] == selected_date]
                 date_summary_df = final_matrix[final_matrix['Workshop Date'] == selected_date].copy()
 
-                if sort_option == "First Join Time (Earliest First)":
-                    date_summary_df = date_summary_df.sort_values(by=['first_join', 'User Name'], ascending=[False, False])
-                elif sort_option == "Total Active Duration (Longest First)":
+                # Default sort: Longest duration at the top of the chart
+                if sort_option == "Total Active Duration (Longest First)":
                     date_summary_df = date_summary_df.sort_values(by=['actual_duration_mins', 'User Name'], ascending=[True, False])
+                elif sort_option == "First Join Time (Earliest First)":
+                    date_summary_df = date_summary_df.sort_values(by=['first_join', 'User Name'], ascending=[False, False])
                 else:
                     date_summary_df = date_summary_df.sort_values(by='User Name', ascending=False)
 
                 ordered_users = date_summary_df[['User Name', 'User Email', 'actual_duration_mins']].values.tolist()
 
                 if ordered_users:
+                    # Determine slider bounds from session timestamps (rounded to minutes)
+                    min_dt = date_raw_df['Join Time'].min().floor('min').to_pydatetime()
+                    max_dt = date_raw_df['Leave Time'].max().ceil('min').to_pydatetime()
+                    if min_dt >= max_dt:
+                        max_dt = min_dt + timedelta(minutes=1)
+
+                    # Default slider position to 11:00 AM if within range, else midpoint
+                    default_cutoff = datetime.combine(selected_date, time(11, 0))
+                    if default_cutoff < min_dt or default_cutoff > max_dt:
+                        default_cutoff = min_dt + (max_dt - min_dt) / 2
+
+                    cutoff_dt = st.slider(
+                        "Inspect Attendance At / After Time",
+                        min_value=min_dt,
+                        max_value=max_dt,
+                        value=default_cutoff,
+                        step=timedelta(minutes=1),
+                        format="HH:mm",
+                        key="gantt_time_slider"
+                    )
+                    cutoff_ts = pd.Timestamp(cutoff_dt)
+
                     fig_height = max(4, len(ordered_users) * 0.35 + 1.5)
                     fig_gantt, ax_gantt = plt.subplots(figsize=(12, fig_height))
 
                     y_labels = []
+                    active_at_or_after_users = []
+
                     for idx, (u_name, u_email, u_dur) in enumerate(ordered_users):
                         user_sessions = date_raw_df[(date_raw_df['User Name'] == u_name) & (date_raw_df['User Email'] == u_email)]
                         merged_blocks = get_merged_intervals(user_sessions)
+
+                        # Check if participant had any active presence at or after cutoff_ts
+                        stayed_after = any(end_dt >= cutoff_ts for _, end_dt in merged_blocks)
+                        if stayed_after:
+                            active_at_or_after_users.append((u_name, u_email, u_dur))
 
                         bars = []
                         for start_dt, end_dt in merged_blocks:
                             start_num = mdates.date2num(start_dt)
                             width_num = mdates.date2num(end_dt) - start_num
                             if width_num <= 0:
-                                width_num = 1 / (24 * 60)  # Minimum 1-minute sliver for visibility
+                                width_num = 1 / (24 * 60)
                             bars.append((start_num, width_num))
 
-                        ax_gantt.broken_barh(bars, (idx - 0.35, 0.7), facecolors='#2196F3', edgecolors='#0D47A1', linewidth=0.8)
+                        # Highlight participants present at/after slider time vs those who left earlier
+                        bar_face = '#2196F3' if stayed_after else '#90A4AE'
+                        bar_edge = '#0D47A1' if stayed_after else '#546E7A'
+                        bar_alpha = 0.95 if stayed_after else 0.45
+
+                        ax_gantt.broken_barh(
+                            bars,
+                            (idx - 0.35, 0.7),
+                            facecolors=bar_face,
+                            edgecolors=bar_edge,
+                            linewidth=0.8,
+                            alpha=bar_alpha
+                        )
                         y_labels.append(f"{u_name} ({int(round(u_dur))}m)")
 
                     # Official start reference line
                     official_dt = pd.to_datetime(f"{selected_date} {official_start_time.strftime('%H:%M:%S')}")
-                    ax_gantt.axvline(mdates.date2num(official_dt), color='#E53935', linestyle='--', linewidth=1.5, label=f"Official Start ({official_start_time.strftime('%H:%M')})")
+                    ax_gantt.axvline(
+                        mdates.date2num(official_dt),
+                        color='#E53935',
+                        linestyle='--',
+                        linewidth=1.5,
+                        label=f"Official Start ({official_start_time.strftime('%H:%M')})"
+                    )
+
+                    # Interactive slider vertical line
+                    ax_gantt.axvline(
+                        mdates.date2num(cutoff_ts),
+                        color='#FF9800',
+                        linestyle='-',
+                        linewidth=2.0,
+                        label=f"Slider Marker ({cutoff_ts.strftime('%H:%M')})"
+                    )
 
                     ax_gantt.set_yticks(range(len(ordered_users)))
                     ax_gantt.set_yticklabels(y_labels, fontsize=9)
@@ -315,10 +373,23 @@ if uploaded_files:
                     
                     style_chart_transparent(fig_gantt, ax_gantt)
                     legend = ax_gantt.legend(loc='upper right', frameon=True)
-                    legend.get_frame().set_alpha(0.2)
+                    legend.get_frame().set_alpha(0.25)
 
                     plt.tight_layout()
                     st.pyplot(fig_gantt)
+
+                    # Summary of participants present at or after the slider time (ordered longest first)
+                    st.markdown(
+                        f"**Participants present at or after {cutoff_ts.strftime('%H:%M')}:** "
+                        f"`{len(active_at_or_after_users)}` of `{len(ordered_users)}`"
+                    )
+                    if active_at_or_after_users:
+                        # Reverse because matplotlib plots index 0 at the bottom
+                        stayed_df = pd.DataFrame(
+                            reversed(active_at_or_after_users),
+                            columns=["User Name", "User Email", "Total Active Mins"]
+                        )
+                        st.dataframe(stayed_df, use_container_width=True)
             
             # ----------------- SECTION 4: PRESENCE FILTER -----------------
             st.divider()
