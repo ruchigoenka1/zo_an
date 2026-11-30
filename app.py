@@ -99,8 +99,10 @@ def calc_actual_duration_merged(group_df):
 
 def parse_zoom_chat_files(chat_files):
     """
-    Parses standard Zoom .txt chat exports (and structured .csv/.xlsx chat logs),
-    counting total messages and occurrences of BO/BO1-4/AW/AW1-3 per participant.
+    Parses standard Zoom .txt chat exports (and structured .csv/.xlsx chat logs).
+    - Counts occurrences of BO, BO1-BO4, AW, AW1-AW3 per participant.
+    - Counts `other_messages`: messages that are NOT purely BO/AW prompt responses
+      (i.e., general questions, comments, or substantive messages).
     """
     records = []
     # Pattern 1: Standard Zoom TXT -> "10:32:15 From John Doe to Everyone:"
@@ -157,16 +159,29 @@ def parse_zoom_chat_files(chat_files):
         kw: re.compile(rf'(?<![A-Za-z0-9]){re.escape(kw)}(?![A-Za-z0-9])', re.IGNORECASE)
         for kw in TARGET_KEYWORDS
     }
+    # Combined pattern to strip out BO/AW tokens and punctuation to check if real message content remains
+    any_kw_pattern = re.compile(
+        r'(?<![A-Za-z0-9])(?:' + '|'.join(re.escape(k) for k in TARGET_KEYWORDS) + r')(?![A-Za-z0-9])',
+        re.IGNORECASE
+    )
 
     rows = []
     for sender, msg in records:
-        row_data = {'User Name': sender, 'total_messages': 1}
+        # Strip out BO/AW tags and punctuation/whitespace to see if there is any non-BO/AW text
+        residual_text = any_kw_pattern.sub('', msg)
+        residual_text = re.sub(r'[\s\.,\-:;!?\(\)\[\]/\\]+', '', residual_text)
+        is_non_bo_aw_msg = 1 if len(residual_text) > 0 else 0
+
+        row_data = {
+            'User Name': sender,
+            'other_messages': is_non_bo_aw_msg
+        }
         for kw, pat in kw_patterns.items():
             row_data[kw] = len(pat.findall(msg))
         rows.append(row_data)
 
     chat_df = pd.DataFrame(rows)
-    agg_cols = ['total_messages'] + TARGET_KEYWORDS
+    agg_cols = ['other_messages'] + TARGET_KEYWORDS
     chat_summary = chat_df.groupby('User Name', as_index=False)[agg_cols].sum()
     chat_summary['BO_Total'] = chat_summary[['BO', 'BO1', 'BO2', 'BO3', 'BO4']].sum(axis=1)
     chat_summary['AW_Total'] = chat_summary[['AW', 'AW1', 'AW2', 'AW3']].sum(axis=1)
@@ -305,10 +320,8 @@ if uploaded_files:
             if uploaded_chat_files:
                 chat_summary_df = parse_zoom_chat_files(uploaded_chat_files)
                 if not chat_summary_df.empty:
-                    # Exclude names matching excluded host emails if present in attendance
                     excluded_names = set()
                     if exclude_list:
-                        # Also match common host names from excluded prefixes
                         for em in exclude_list:
                             prefix = em.split('@')[0].replace('.', ' ').replace('_', ' ').title()
                             excluded_names.add(prefix)
@@ -318,7 +331,7 @@ if uploaded_files:
             # Merge chat metrics into final_matrix if chat file was uploaded
             if has_chat_data:
                 final_matrix = pd.merge(final_matrix, chat_summary_df, on='User Name', how='left')
-                chat_numeric_cols = ['total_messages', 'BO_Total', 'AW_Total', 'total_keyword_hits'] + TARGET_KEYWORDS
+                chat_numeric_cols = ['other_messages', 'BO_Total', 'AW_Total', 'total_keyword_hits'] + TARGET_KEYWORDS
                 for c in chat_numeric_cols:
                     final_matrix[c] = final_matrix[c].fillna(0).astype(int)
             
@@ -343,15 +356,18 @@ if uploaded_files:
             if has_chat_data:
                 st.divider()
                 st.subheader("Chat Box Engagement & Keyword Tracker (BO / AW)")
-                st.markdown("Tracks total messages sent per participant along with exact counts for **BO, BO1–BO4** and **AW, AW1–AW3**.")
+                st.markdown(
+                    "Tracks **General Messages** (excluding pure `BO`/`AW` replies) alongside exact counts for "
+                    "**BO, BO1–BO4** and **AW, AW1–AW3**."
+                )
                 
                 display_chat_cols = [
-                    'User Name', 'total_messages', 'total_keyword_hits',
+                    'User Name', 'other_messages', 'total_keyword_hits',
                     'BO_Total', 'BO', 'BO1', 'BO2', 'BO3', 'BO4',
                     'AW_Total', 'AW', 'AW1', 'AW2', 'AW3'
                 ]
                 chat_sorted = chat_summary_df[display_chat_cols].sort_values(
-                    by=['total_keyword_hits', 'total_messages'], ascending=[False, False]
+                    by=['total_keyword_hits', 'other_messages'], ascending=[False, False]
                 ).reset_index(drop=True)
                 st.dataframe(chat_sorted, use_container_width=True)
 
@@ -359,7 +375,6 @@ if uploaded_files:
             st.divider()
             st.subheader("Recommended Leads to Call")
 
-            # Compute workshop end per date & check presence in last 30 mins + full attendance
             date_end_map = master_raw_df.groupby('Workshop Date')['Leave Time'].max().to_dict()
 
             def evaluate_attendance_criteria(row):
@@ -376,9 +391,7 @@ if uploaded_files:
                 ]
                 merged_blocks = get_merged_intervals(user_sessions)
 
-                # Present in the final 30 minutes (any active overlap with [w_end - 30m, w_end])
                 present_last_30 = any(end_dt >= last_30_cutoff for _, end_dt in merged_blocks)
-                # Attended >= 85% of official workshop duration (complete workshop)
                 completion_pct = round(min((row['actual_duration_mins'] / official_workshop_mins) * 100.0, 100.0), 1)
                 attended_complete = completion_pct >= 85.0
 
@@ -392,13 +405,13 @@ if uploaded_files:
             if has_chat_data:
                 st.markdown(
                     "**Mode: Chat + Attendance Intelligence** — Prioritizes participants who actively responded with "
-                    "**BO / AW** prompts, sent chat messages, stayed for the final 30 minutes, and completed the session."
+                    "**BO / AW** prompts, sent general chat messages, stayed for the final 30 minutes, and completed the session."
                 )
 
-                # Engagement score combining BO/AW responses, total chat activity, final-30-min stay, and completion
+                # Engagement score combining BO/AW responses, non-BO/AW messages, final-30-min stay, and completion
                 leads_df['call_priority_score'] = (
                     leads_df['total_keyword_hits'] * 15
-                    + leads_df['total_messages'] * 3
+                    + leads_df['other_messages'] * 5
                     + leads_df['present_last_30_mins'].astype(int) * 20
                     + (leads_df['completion_pct'] * 0.3)
                 ).round(1)
@@ -406,11 +419,11 @@ if uploaded_files:
                 def assign_tier_with_chat(r):
                     if r['total_keyword_hits'] >= 2 and r['present_last_30_mins']:
                         return "Hot Lead (High BO/AW + Stayed Till End)"
-                    elif (r['total_keyword_hits'] >= 1 or r['total_messages'] >= 3) and r['present_last_30_mins']:
+                    elif (r['total_keyword_hits'] >= 1 or r['other_messages'] >= 2) and r['present_last_30_mins']:
                         return "Warm Lead (Engaged in Chat + Stayed Till End)"
                     elif r['attended_complete'] and r['present_last_30_mins']:
                         return "Silent Finisher (Full Session + Last 30m)"
-                    elif r['total_keyword_hits'] >= 1 or r['total_messages'] >= 2:
+                    elif r['total_keyword_hits'] >= 1 or r['other_messages'] >= 2:
                         return "Follow-Up (Engaged Early, Left Early)"
                     else:
                         return "Low Priority"
@@ -422,7 +435,7 @@ if uploaded_files:
 
                 rec_cols = [
                     'Call Priority', 'User Name', 'User Email', 'Workshop Date',
-                    'total_keyword_hits', 'BO_Total', 'AW_Total', 'total_messages',
+                    'total_keyword_hits', 'BO_Total', 'AW_Total', 'other_messages',
                     'actual_duration_mins', 'completion_pct', 'present_last_30_mins'
                 ]
                 st.write(f"**Identified {len(recommended_calls)} potential participants to call:**")
