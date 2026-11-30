@@ -9,7 +9,7 @@ st.set_page_config(page_title="Business Clarity Workshop - Attendance Matrix", l
 
 st.title("Workshop Engagement & Clustering Data Prep")
 
-# Added the new emails to the default exclude list
+# Default exclude list
 default_exclude_list = [
     "ashutosh.goenka123@gmail.com",
     "admin@yourdomain.com",
@@ -18,18 +18,21 @@ default_exclude_list = [
 ]
 default_exclude_str = "\n".join(default_exclude_list)
 
-col1, col2, col3 = st.columns(3)
+col1, col2, col3, col4 = st.columns([1.2, 1.2, 1, 1.3])
 with col1:
-    uploaded_files = st.file_uploader("Upload Zoom Data", type=['csv', 'xlsx'], accept_multiple_files=True)
+    uploaded_files = st.file_uploader("Upload Zoom Attendance Data", type=['csv', 'xlsx'], accept_multiple_files=True)
 with col2:
-    # Default workshop starting time set to 10:00 AM
-    official_start_time = st.time_input("Official Start Time (Applies to all)", value=time(10, 0))
+    uploaded_chat_files = st.file_uploader("Upload Zoom Chat File (Optional)", type=['txt', 'csv', 'xlsx'], accept_multiple_files=True)
 with col3:
+    official_start_time = st.time_input("Official Start Time (Applies to all)", value=time(10, 0))
+with col4:
     exclude_emails_input = st.text_area(
         "Emails to Exclude (comma or line separated)", 
         value=default_exclude_str,
         placeholder="host@example.com\nadmin@example.com"
     )
+
+TARGET_KEYWORDS = ["BO", "BO1", "BO2", "BO3", "BO4", "AW", "AW1", "AW2", "AW3"]
 
 def align_headers(df):
     cols_str = df.columns.astype(str).str.lower()
@@ -93,6 +96,82 @@ def calc_actual_duration_merged(group_df):
         return 0
     total_seconds = sum((iv[1] - iv[0]).total_seconds() for iv in merged)
     return total_seconds / 60.0
+
+def parse_zoom_chat_files(chat_files):
+    """
+    Parses standard Zoom .txt chat exports (and structured .csv/.xlsx chat logs),
+    counting total messages and occurrences of BO/BO1-4/AW/AW1-3 per participant.
+    """
+    records = []
+    # Pattern 1: Standard Zoom TXT -> "10:32:15 From John Doe to Everyone:"
+    pattern_from_to = re.compile(
+        r'^\s*(?:\d{4}-\d{2}-\d{2}\s+)?\d{1,2}:\d{2}(?::\d{2})?\s+(?:AM|PM)?\s*From\s+(.+?)\s+to\s+.+?:(.*)$',
+        re.IGNORECASE
+    )
+    # Pattern 2: Tab-separated Zoom TXT -> "10:32:15\tJohn Doe:\tMessage"
+    pattern_tab = re.compile(
+        r'^\s*\d{1,2}:\d{2}(?::\d{2})?\t+([^\t:]+?):?\t+(.*)$'
+    )
+
+    for cf in chat_files:
+        fname = cf.name.lower()
+        if fname.endswith('.txt'):
+            raw_text = cf.getvalue().decode('utf-8', errors='replace')
+            current_sender = None
+            current_msg_parts = []
+
+            for line in raw_text.splitlines():
+                m1 = pattern_from_to.match(line)
+                m2 = pattern_tab.match(line)
+                if m1:
+                    if current_sender is not None:
+                        records.append((current_sender, " ".join(current_msg_parts).strip()))
+                    current_sender = m1.group(1).strip().title()
+                    current_msg_parts = [m1.group(2).strip()] if m1.group(2).strip() else []
+                elif m2:
+                    if current_sender is not None:
+                        records.append((current_sender, " ".join(current_msg_parts).strip()))
+                    current_sender = m2.group(1).strip().title()
+                    current_msg_parts = [m2.group(2).strip()] if m2.group(2).strip() else []
+                else:
+                    if current_sender is not None and line.strip():
+                        current_msg_parts.append(line.strip())
+
+            if current_sender is not None:
+                records.append((current_sender, " ".join(current_msg_parts).strip()))
+
+        elif fname.endswith(('.csv', '.xlsx')):
+            cdf = pd.read_csv(cf) if fname.endswith('.csv') else pd.read_excel(cf)
+            cdf.columns = cdf.columns.astype(str).str.strip().str.lower()
+            sender_col = next((c for c in cdf.columns if any(k in c for k in ['sender', 'from', 'name', 'user'])), None)
+            msg_col = next((c for c in cdf.columns if any(k in c for k in ['message', 'chat', 'text', 'content'])), None)
+            if sender_col and msg_col:
+                for _, r in cdf.dropna(subset=[sender_col, msg_col]).iterrows():
+                    records.append((str(r[sender_col]).strip().title(), str(r[msg_col]).strip()))
+
+    if not records:
+        return pd.DataFrame()
+
+    # Precompile whole-token regexes (case-insensitive) so BO1 does not double-count as BO
+    kw_patterns = {
+        kw: re.compile(rf'(?<![A-Za-z0-9]){re.escape(kw)}(?![A-Za-z0-9])', re.IGNORECASE)
+        for kw in TARGET_KEYWORDS
+    }
+
+    rows = []
+    for sender, msg in records:
+        row_data = {'User Name': sender, 'total_messages': 1}
+        for kw, pat in kw_patterns.items():
+            row_data[kw] = len(pat.findall(msg))
+        rows.append(row_data)
+
+    chat_df = pd.DataFrame(rows)
+    agg_cols = ['total_messages'] + TARGET_KEYWORDS
+    chat_summary = chat_df.groupby('User Name', as_index=False)[agg_cols].sum()
+    chat_summary['BO_Total'] = chat_summary[['BO', 'BO1', 'BO2', 'BO3', 'BO4']].sum(axis=1)
+    chat_summary['AW_Total'] = chat_summary[['AW', 'AW1', 'AW2', 'AW3']].sum(axis=1)
+    chat_summary['total_keyword_hits'] = chat_summary['BO_Total'] + chat_summary['AW_Total']
+    return chat_summary
 
 def style_chart_transparent(fig, ax):
     """
@@ -219,6 +298,29 @@ if uploaded_files:
         if all_data:
             final_matrix = pd.concat(all_data, ignore_index=True)
             master_raw_df = pd.concat(all_raw_data, ignore_index=True)
+
+            # Parse optional chat files and filter out excluded host names
+            chat_summary_df = pd.DataFrame()
+            has_chat_data = False
+            if uploaded_chat_files:
+                chat_summary_df = parse_zoom_chat_files(uploaded_chat_files)
+                if not chat_summary_df.empty:
+                    # Exclude names matching excluded host emails if present in attendance
+                    excluded_names = set()
+                    if exclude_list:
+                        # Also match common host names from excluded prefixes
+                        for em in exclude_list:
+                            prefix = em.split('@')[0].replace('.', ' ').replace('_', ' ').title()
+                            excluded_names.add(prefix)
+                    chat_summary_df = chat_summary_df[~chat_summary_df['User Name'].isin(excluded_names)].reset_index(drop=True)
+                    has_chat_data = not chat_summary_df.empty
+
+            # Merge chat metrics into final_matrix if chat file was uploaded
+            if has_chat_data:
+                final_matrix = pd.merge(final_matrix, chat_summary_df, on='User Name', how='left')
+                chat_numeric_cols = ['total_messages', 'BO_Total', 'AW_Total', 'total_keyword_hits'] + TARGET_KEYWORDS
+                for c in chat_numeric_cols:
+                    final_matrix[c] = final_matrix[c].fillna(0).astype(int)
             
             cols = final_matrix.columns.tolist()
             if 'Workshop Date' in cols:
@@ -236,6 +338,115 @@ if uploaded_files:
                 file_name="master_workshop_clustering_matrix.csv",
                 mime="text/csv",
             )
+
+            # ----------------- SECTION 1B: CHAT ENGAGEMENT BREAKDOWN (IF UPLOADED) -----------------
+            if has_chat_data:
+                st.divider()
+                st.subheader("Chat Box Engagement & Keyword Tracker (BO / AW)")
+                st.markdown("Tracks total messages sent per participant along with exact counts for **BO, BO1–BO4** and **AW, AW1–AW3**.")
+                
+                display_chat_cols = [
+                    'User Name', 'total_messages', 'total_keyword_hits',
+                    'BO_Total', 'BO', 'BO1', 'BO2', 'BO3', 'BO4',
+                    'AW_Total', 'AW', 'AW1', 'AW2', 'AW3'
+                ]
+                chat_sorted = chat_summary_df[display_chat_cols].sort_values(
+                    by=['total_keyword_hits', 'total_messages'], ascending=[False, False]
+                ).reset_index(drop=True)
+                st.dataframe(chat_sorted, use_container_width=True)
+
+            # ----------------- SECTION 1C: POTENTIAL PEOPLE TO CALL (RECOMMENDATION ENGINE) -----------------
+            st.divider()
+            st.subheader("Recommended Leads to Call")
+
+            # Compute workshop end per date & check presence in last 30 mins + full attendance
+            date_end_map = master_raw_df.groupby('Workshop Date')['Leave Time'].max().to_dict()
+
+            def evaluate_attendance_criteria(row):
+                w_date = row['Workshop Date']
+                w_end = date_end_map[w_date]
+                w_start = pd.to_datetime(f"{w_date} {official_start_time.strftime('%H:%M:%S')}")
+                official_workshop_mins = max((w_end - w_start).total_seconds() / 60.0, 1.0)
+                last_30_cutoff = w_end - timedelta(minutes=30)
+
+                user_sessions = master_raw_df[
+                    (master_raw_df['Workshop Date'] == w_date) &
+                    (master_raw_df['User Name'] == row['User Name']) &
+                    (master_raw_df['User Email'] == row['User Email'])
+                ]
+                merged_blocks = get_merged_intervals(user_sessions)
+
+                # Present in the final 30 minutes (any active overlap with [w_end - 30m, w_end])
+                present_last_30 = any(end_dt >= last_30_cutoff for _, end_dt in merged_blocks)
+                # Attended >= 85% of official workshop duration (complete workshop)
+                completion_pct = round(min((row['actual_duration_mins'] / official_workshop_mins) * 100.0, 100.0), 1)
+                attended_complete = completion_pct >= 85.0
+
+                return pd.Series([present_last_30, attended_complete, completion_pct])
+
+            leads_df = final_matrix.copy()
+            leads_df[['present_last_30_mins', 'attended_complete', 'completion_pct']] = leads_df.apply(
+                evaluate_attendance_criteria, axis=1
+            )
+
+            if has_chat_data:
+                st.markdown(
+                    "**Mode: Chat + Attendance Intelligence** — Prioritizes participants who actively responded with "
+                    "**BO / AW** prompts, sent chat messages, stayed for the final 30 minutes, and completed the session."
+                )
+
+                # Engagement score combining BO/AW responses, total chat activity, final-30-min stay, and completion
+                leads_df['call_priority_score'] = (
+                    leads_df['total_keyword_hits'] * 15
+                    + leads_df['total_messages'] * 3
+                    + leads_df['present_last_30_mins'].astype(int) * 20
+                    + (leads_df['completion_pct'] * 0.3)
+                ).round(1)
+
+                def assign_tier_with_chat(r):
+                    if r['total_keyword_hits'] >= 2 and r['present_last_30_mins']:
+                        return "Hot Lead (High BO/AW + Stayed Till End)"
+                    elif (r['total_keyword_hits'] >= 1 or r['total_messages'] >= 3) and r['present_last_30_mins']:
+                        return "Warm Lead (Engaged in Chat + Stayed Till End)"
+                    elif r['attended_complete'] and r['present_last_30_mins']:
+                        return "Silent Finisher (Full Session + Last 30m)"
+                    elif r['total_keyword_hits'] >= 1 or r['total_messages'] >= 2:
+                        return "Follow-Up (Engaged Early, Left Early)"
+                    else:
+                        return "Low Priority"
+
+                leads_df['Call Priority'] = leads_df.apply(assign_tier_with_chat, axis=1)
+                recommended_calls = leads_df[leads_df['Call Priority'] != "Low Priority"].sort_values(
+                    by=['call_priority_score', 'actual_duration_mins'], ascending=[False, False]
+                ).reset_index(drop=True)
+
+                rec_cols = [
+                    'Call Priority', 'User Name', 'User Email', 'Workshop Date',
+                    'total_keyword_hits', 'BO_Total', 'AW_Total', 'total_messages',
+                    'actual_duration_mins', 'completion_pct', 'present_last_30_mins'
+                ]
+                st.write(f"**Identified {len(recommended_calls)} potential participants to call:**")
+                st.dataframe(recommended_calls[rec_cols], use_container_width=True)
+
+            else:
+                st.markdown(
+                    "**Mode: Attendance-Only Fallback** *(No chat file uploaded)* — Recommends participants who "
+                    "**attended the complete workshop (≥85% of session duration)** AND **stayed through the last 30 minutes**."
+                )
+
+                recommended_calls = leads_df[
+                    leads_df['attended_complete'] & leads_df['present_last_30_mins']
+                ].sort_values(
+                    by=['actual_duration_mins', 'completion_pct'], ascending=[False, False]
+                ).reset_index(drop=True)
+
+                recommended_calls['Call Priority'] = "High Intent (Complete Workshop + Last 30 Mins)"
+                rec_cols = [
+                    'Call Priority', 'User Name', 'User Email', 'Workshop Date',
+                    'actual_duration_mins', 'completion_pct', 'first_join', 'last_leave', 'present_last_30_mins'
+                ]
+                st.write(f"**Identified {len(recommended_calls)} participants who completed the workshop and stayed for the last 30 minutes:**")
+                st.dataframe(recommended_calls[rec_cols], use_container_width=True)
             
             # ----------------- SECTION 2: HISTOGRAM -----------------
             st.divider()
@@ -269,7 +480,6 @@ if uploaded_files:
                 date_raw_df = master_raw_df[master_raw_df['Workshop Date'] == selected_date]
                 date_summary_df = final_matrix[final_matrix['Workshop Date'] == selected_date].copy()
 
-                # Default sort: Longest duration at the top of the chart
                 if sort_option == "Total Active Duration (Longest First)":
                     date_summary_df = date_summary_df.sort_values(by=['actual_duration_mins', 'User Name'], ascending=[True, False])
                 elif sort_option == "First Join Time (Earliest First)":
@@ -280,18 +490,15 @@ if uploaded_files:
                 ordered_users = date_summary_df[['User Name', 'User Email', 'actual_duration_mins']].values.tolist()
 
                 if ordered_users:
-                    # Determine slider bounds from session timestamps (rounded to minutes)
                     min_dt = date_raw_df['Join Time'].min().floor('min').to_pydatetime()
                     max_dt = date_raw_df['Leave Time'].max().ceil('min').to_pydatetime()
                     if min_dt >= max_dt:
                         max_dt = min_dt + timedelta(minutes=1)
 
-                    # Default slider position to 11:00 AM if within range, else midpoint
                     default_cutoff = datetime.combine(selected_date, time(11, 0))
                     if default_cutoff < min_dt or default_cutoff > max_dt:
                         default_cutoff = min_dt + (max_dt - min_dt) / 2
 
-                    # Initialize or clamp synchronized session state for slider + time input
                     if st.session_state.get("gantt_active_date") != selected_date:
                         st.session_state["gantt_active_date"] = selected_date
                         st.session_state["gantt_time_slider"] = default_cutoff
@@ -343,7 +550,6 @@ if uploaded_files:
                         user_sessions = date_raw_df[(date_raw_df['User Name'] == u_name) & (date_raw_df['User Email'] == u_email)]
                         merged_blocks = get_merged_intervals(user_sessions)
 
-                        # Check if participant had any active presence at or after cutoff_ts
                         stayed_after = any(end_dt >= cutoff_ts for _, end_dt in merged_blocks)
                         if stayed_after:
                             active_at_or_after_users.append((u_name, u_email, u_dur))
@@ -356,7 +562,6 @@ if uploaded_files:
                                 width_num = 1 / (24 * 60)
                             bars.append((start_num, width_num))
 
-                        # Highlight participants present at/after slider time vs those who left earlier
                         bar_face = '#2196F3' if stayed_after else '#90A4AE'
                         bar_edge = '#0D47A1' if stayed_after else '#546E7A'
                         bar_alpha = 0.95 if stayed_after else 0.45
@@ -371,7 +576,6 @@ if uploaded_files:
                         )
                         y_labels.append(f"{u_name} ({int(round(u_dur))}m)")
 
-                    # Official start reference line
                     official_dt = pd.to_datetime(f"{selected_date} {official_start_time.strftime('%H:%M:%S')}")
                     ax_gantt.axvline(
                         mdates.date2num(official_dt),
@@ -381,7 +585,6 @@ if uploaded_files:
                         label=f"Official Start ({official_start_time.strftime('%H:%M')})"
                     )
 
-                    # Interactive slider vertical line
                     ax_gantt.axvline(
                         mdates.date2num(cutoff_ts),
                         color='#FF9800',
@@ -409,13 +612,11 @@ if uploaded_files:
                     plt.tight_layout()
                     st.pyplot(fig_gantt)
 
-                    # Summary of participants present at or after the slider time (ordered longest first)
                     st.markdown(
                         f"**Participants present at or after {cutoff_ts.strftime('%H:%M')}:** "
                         f"`{len(active_at_or_after_users)}` of `{len(ordered_users)}`"
                     )
                     if active_at_or_after_users:
-                        # Reverse because matplotlib plots index 0 at the bottom
                         stayed_df = pd.DataFrame(
                             reversed(active_at_or_after_users),
                             columns=["User Name", "User Email", "Total Active Mins"]
