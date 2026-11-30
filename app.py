@@ -32,7 +32,10 @@ with col4:
         placeholder="host@example.com\nadmin@example.com"
     )
 
-TARGET_KEYWORDS = ["BO", "BO1", "BO2", "BO3", "BO4", "AW", "AW1", "AW2", "AW3"]
+TARGET_KEYWORDS = ["BO", "BO1", "BO2", "BO3", "BO4", "AW", "AW1", "AW2", "AW3", "AW4", "AW5", "Leap"]
+
+def normalize_name(name_str):
+    return " ".join(str(name_str).strip().split()).title()
 
 def align_headers(df):
     cols_str = df.columns.astype(str).str.lower()
@@ -99,20 +102,15 @@ def calc_actual_duration_merged(group_df):
 
 def parse_zoom_chat_files(chat_files):
     """
-    Parses standard Zoom .txt chat exports (and structured .csv/.xlsx chat logs).
-    - Counts occurrences of BO, BO1-BO4, AW, AW1-AW3 per participant.
-    - Counts `other_messages`: messages that are NOT purely BO/AW prompt responses
-      (i.e., general questions, comments, or substantive messages).
+    Parses Zoom .txt chat exports (both 'From Name :' and 'From Name To Recipient :' formats)
+    as well as structured .csv/.xlsx chat logs.
+    - Counts occurrences of BO, BO1-BO4, AW, AW1-AW5, and Leap per participant.
+    - Counts `other_messages`: messages that are NOT purely BO/AW/Leap prompt responses.
     """
     records = []
-    # Pattern 1: Standard Zoom TXT -> "10:32:15 From John Doe to Everyone:"
-    pattern_from_to = re.compile(
-        r'^\s*(?:\d{4}-\d{2}-\d{2}\s+)?\d{1,2}:\d{2}(?::\d{2})?\s+(?:AM|PM)?\s*From\s+(.+?)\s+to\s+.+?:(.*)$',
+    pattern_zoom_header = re.compile(
+        r'^\s*(?:\d{4}-\d{2}-\d{2}\s+)?\d{1,2}:\d{2}(?::\d{2})?\s*(?:AM|PM)?\s+From\s+(.+?)(?:\s+To\s+.+?)?\s*:(.*)$',
         re.IGNORECASE
-    )
-    # Pattern 2: Tab-separated Zoom TXT -> "10:32:15\tJohn Doe:\tMessage"
-    pattern_tab = re.compile(
-        r'^\s*\d{1,2}:\d{2}(?::\d{2})?\t+([^\t:]+?):?\t+(.*)$'
     )
 
     for cf in chat_files:
@@ -123,18 +121,13 @@ def parse_zoom_chat_files(chat_files):
             current_msg_parts = []
 
             for line in raw_text.splitlines():
-                m1 = pattern_from_to.match(line)
-                m2 = pattern_tab.match(line)
-                if m1:
+                m = pattern_zoom_header.match(line)
+                if m:
                     if current_sender is not None:
                         records.append((current_sender, " ".join(current_msg_parts).strip()))
-                    current_sender = m1.group(1).strip().title()
-                    current_msg_parts = [m1.group(2).strip()] if m1.group(2).strip() else []
-                elif m2:
-                    if current_sender is not None:
-                        records.append((current_sender, " ".join(current_msg_parts).strip()))
-                    current_sender = m2.group(1).strip().title()
-                    current_msg_parts = [m2.group(2).strip()] if m2.group(2).strip() else []
+                    current_sender = normalize_name(m.group(1))
+                    first_part = m.group(2).strip()
+                    current_msg_parts = [first_part] if first_part else []
                 else:
                     if current_sender is not None and line.strip():
                         current_msg_parts.append(line.strip())
@@ -149,7 +142,7 @@ def parse_zoom_chat_files(chat_files):
             msg_col = next((c for c in cdf.columns if any(k in c for k in ['message', 'chat', 'text', 'content'])), None)
             if sender_col and msg_col:
                 for _, r in cdf.dropna(subset=[sender_col, msg_col]).iterrows():
-                    records.append((str(r[sender_col]).strip().title(), str(r[msg_col]).strip()))
+                    records.append((normalize_name(r[sender_col]), str(r[msg_col]).strip()))
 
     if not records:
         return pd.DataFrame()
@@ -159,7 +152,6 @@ def parse_zoom_chat_files(chat_files):
         kw: re.compile(rf'(?<![A-Za-z0-9]){re.escape(kw)}(?![A-Za-z0-9])', re.IGNORECASE)
         for kw in TARGET_KEYWORDS
     }
-    # Combined pattern to strip out BO/AW tokens and punctuation to check if real message content remains
     any_kw_pattern = re.compile(
         r'(?<![A-Za-z0-9])(?:' + '|'.join(re.escape(k) for k in TARGET_KEYWORDS) + r')(?![A-Za-z0-9])',
         re.IGNORECASE
@@ -167,14 +159,14 @@ def parse_zoom_chat_files(chat_files):
 
     rows = []
     for sender, msg in records:
-        # Strip out BO/AW tags and punctuation/whitespace to see if there is any non-BO/AW text
+        # Strip out BO/AW/Leap tags and punctuation/whitespace to check if non-keyword text remains
         residual_text = any_kw_pattern.sub('', msg)
         residual_text = re.sub(r'[\s\.,\-:;!?\(\)\[\]/\\]+', '', residual_text)
-        is_non_bo_aw_msg = 1 if len(residual_text) > 0 else 0
+        is_non_kw_msg = 1 if len(residual_text) > 0 else 0
 
         row_data = {
             'User Name': sender,
-            'other_messages': is_non_bo_aw_msg
+            'other_messages': is_non_kw_msg
         }
         for kw, pat in kw_patterns.items():
             row_data[kw] = len(pat.findall(msg))
@@ -184,8 +176,8 @@ def parse_zoom_chat_files(chat_files):
     agg_cols = ['other_messages'] + TARGET_KEYWORDS
     chat_summary = chat_df.groupby('User Name', as_index=False)[agg_cols].sum()
     chat_summary['BO_Total'] = chat_summary[['BO', 'BO1', 'BO2', 'BO3', 'BO4']].sum(axis=1)
-    chat_summary['AW_Total'] = chat_summary[['AW', 'AW1', 'AW2', 'AW3']].sum(axis=1)
-    chat_summary['total_keyword_hits'] = chat_summary['BO_Total'] + chat_summary['AW_Total']
+    chat_summary['AW_Total'] = chat_summary[['AW', 'AW1', 'AW2', 'AW3', 'AW4', 'AW5']].sum(axis=1)
+    chat_summary['total_keyword_hits'] = chat_summary['BO_Total'] + chat_summary['AW_Total'] + chat_summary['Leap']
     return chat_summary
 
 def style_chart_transparent(fig, ax):
@@ -244,7 +236,7 @@ if uploaded_files:
                 st.warning(f"File '{uploaded_file.name}' is missing standard Zoom columns. Skipping.")
                 continue
                 
-            df['User Name'] = df[name_col].astype(str).str.strip().str.title()
+            df['User Name'] = df[name_col].apply(normalize_name)
             if email_col:
                 df['User Email'] = df[email_col].astype(str).str.strip().str.lower()
             else:
@@ -314,23 +306,28 @@ if uploaded_files:
             final_matrix = pd.concat(all_data, ignore_index=True)
             master_raw_df = pd.concat(all_raw_data, ignore_index=True)
 
-            # Parse optional chat files and filter out excluded host names
+            # Parse optional chat files and filter out excluded host/team names
             chat_summary_df = pd.DataFrame()
             has_chat_data = False
             if uploaded_chat_files:
                 chat_summary_df = parse_zoom_chat_files(uploaded_chat_files)
                 if not chat_summary_df.empty:
-                    excluded_names = set()
+                    excluded_names = {"Team Ashutosh"}
                     if exclude_list:
                         for em in exclude_list:
-                            prefix = em.split('@')[0].replace('.', ' ').replace('_', ' ').title()
+                            prefix = normalize_name(em.split('@')[0].replace('.', ' ').replace('_', ' '))
                             excluded_names.add(prefix)
                     chat_summary_df = chat_summary_df[~chat_summary_df['User Name'].isin(excluded_names)].reset_index(drop=True)
                     has_chat_data = not chat_summary_df.empty
 
-            # Merge chat metrics into final_matrix if chat file was uploaded
+            # Merge chat metrics into final_matrix (case-insensitive normalized key)
             if has_chat_data:
-                final_matrix = pd.merge(final_matrix, chat_summary_df, on='User Name', how='left')
+                final_matrix['_merge_key'] = final_matrix['User Name'].apply(normalize_name)
+                chat_merge = chat_summary_df.copy()
+                chat_merge['_merge_key'] = chat_merge['User Name'].apply(normalize_name)
+                chat_merge = chat_merge.drop(columns=['User Name'])
+
+                final_matrix = pd.merge(final_matrix, chat_merge, on='_merge_key', how='left').drop(columns=['_merge_key'])
                 chat_numeric_cols = ['other_messages', 'BO_Total', 'AW_Total', 'total_keyword_hits'] + TARGET_KEYWORDS
                 for c in chat_numeric_cols:
                     final_matrix[c] = final_matrix[c].fillna(0).astype(int)
@@ -355,19 +352,19 @@ if uploaded_files:
             # ----------------- SECTION 1B: CHAT ENGAGEMENT BREAKDOWN (IF UPLOADED) -----------------
             if has_chat_data:
                 st.divider()
-                st.subheader("Chat Box Engagement & Keyword Tracker (BO / AW)")
+                st.subheader("Chat Box Engagement & Keyword Tracker (BO / AW / Leap)")
                 st.markdown(
-                    "Tracks **General Messages** (excluding pure `BO`/`AW` replies) alongside exact counts for "
-                    "**BO, BO1–BO4** and **AW, AW1–AW3**."
+                    "Tracks **General Messages** (excluding pure `BO`/`AW`/`Leap` replies) alongside exact counts for "
+                    "**BO, BO1–BO4**, **AW, AW1–AW5**, and **Leap**."
                 )
                 
                 display_chat_cols = [
-                    'User Name', 'other_messages', 'total_keyword_hits',
+                    'User Name', 'other_messages', 'total_keyword_hits', 'Leap',
                     'BO_Total', 'BO', 'BO1', 'BO2', 'BO3', 'BO4',
-                    'AW_Total', 'AW', 'AW1', 'AW2', 'AW3'
+                    'AW_Total', 'AW', 'AW1', 'AW2', 'AW3', 'AW4', 'AW5'
                 ]
                 chat_sorted = chat_summary_df[display_chat_cols].sort_values(
-                    by=['total_keyword_hits', 'other_messages'], ascending=[False, False]
+                    by=['Leap', 'total_keyword_hits', 'other_messages'], ascending=[False, False, False]
                 ).reset_index(drop=True)
                 st.dataframe(chat_sorted, use_container_width=True)
 
@@ -404,20 +401,22 @@ if uploaded_files:
 
             if has_chat_data:
                 st.markdown(
-                    "**Mode: Chat + Attendance Intelligence** — Prioritizes participants who actively responded with "
+                    "**Mode: Chat + Attendance Intelligence** — Prioritizes participants who responded with **Leap**, "
                     "**BO / AW** prompts, sent general chat messages, stayed for the final 30 minutes, and completed the session."
                 )
 
-                # Engagement score combining BO/AW responses, non-BO/AW messages, final-30-min stay, and completion
                 leads_df['call_priority_score'] = (
-                    leads_df['total_keyword_hits'] * 15
+                    leads_df['Leap'] * 25
+                    + (leads_df['BO_Total'] + leads_df['AW_Total']) * 15
                     + leads_df['other_messages'] * 5
                     + leads_df['present_last_30_mins'].astype(int) * 20
                     + (leads_df['completion_pct'] * 0.3)
                 ).round(1)
 
                 def assign_tier_with_chat(r):
-                    if r['total_keyword_hits'] >= 2 and r['present_last_30_mins']:
+                    if r['Leap'] >= 1:
+                        return "Immediate Call (Replied 'Leap')"
+                    elif r['total_keyword_hits'] >= 2 and r['present_last_30_mins']:
                         return "Hot Lead (High BO/AW + Stayed Till End)"
                     elif (r['total_keyword_hits'] >= 1 or r['other_messages'] >= 2) and r['present_last_30_mins']:
                         return "Warm Lead (Engaged in Chat + Stayed Till End)"
@@ -435,7 +434,7 @@ if uploaded_files:
 
                 rec_cols = [
                     'Call Priority', 'User Name', 'User Email', 'Workshop Date',
-                    'total_keyword_hits', 'BO_Total', 'AW_Total', 'other_messages',
+                    'Leap', 'total_keyword_hits', 'BO_Total', 'AW_Total', 'other_messages',
                     'actual_duration_mins', 'completion_pct', 'present_last_30_mins'
                 ]
                 st.write(f"**Identified {len(recommended_calls)} potential participants to call:**")
