@@ -3,6 +3,7 @@ import pandas as pd
 from datetime import datetime
 import re
 import matplotlib.pyplot as plt
+import matplotlib.dates as mdates
 
 st.set_page_config(page_title="Business Clarity Workshop - Attendance Matrix", layout="wide")
 
@@ -59,28 +60,36 @@ def calc_max_simultaneous(group_df):
             
     return max_logins
 
+def get_merged_intervals(group_df):
+    """
+    Merges overlapping time intervals and returns a list of (start, end) tuples.
+    """
+    intervals = group_df[['Join Time', 'Leave Time']].dropna().values.tolist()
+    if not intervals:
+        return []
+        
+    intervals.sort(key=lambda x: x[0])
+    
+    merged = [(pd.Timestamp(intervals[0][0]), pd.Timestamp(intervals[0][1]))]
+    for current in intervals[1:]:
+        curr_start = pd.Timestamp(current[0])
+        curr_end = pd.Timestamp(current[1])
+        last_start, last_end = merged[-1]
+        if curr_start <= last_end:
+            merged[-1] = (last_start, max(last_end, curr_end))
+        else:
+            merged.append((curr_start, curr_end))
+            
+    return merged
+
 def calc_actual_duration_merged(group_df):
     """
     Merges overlapping time intervals to calculate the true active duration 
     without double-counting time if a user is logged in on multiple devices.
     """
-    intervals = group_df[['Join Time', 'Leave Time']].dropna().values.tolist()
-    if not intervals:
+    merged = get_merged_intervals(group_df)
+    if not merged:
         return 0
-        
-    # Sort intervals by join time
-    intervals.sort(key=lambda x: x[0])
-    
-    merged = [intervals[0]]
-    for current in intervals[1:]:
-        last = merged[-1]
-        # If the current interval overlaps with the last one, merge them
-        if current[0] <= last[1]:
-            merged[-1] = (last[0], max(last[1], current[1]))
-        else:
-            merged.append(current)
-            
-    # Calculate the total seconds across all non-overlapping merged intervals
     total_seconds = sum((iv[1] - iv[0]).total_seconds() for iv in merged)
     return total_seconds / 60.0
 
@@ -164,7 +173,6 @@ if uploaded_files:
             summary['official_start_dt'] = pd.to_datetime(date_str + " " + time_str)
             
             # 2. Total span dynamically anchored for late vs early joiners
-            # Takes the latest of either the Official Start Time or their First Join Time
             summary['effective_start'] = summary[['first_join', 'official_start_dt']].max(axis=1)
             summary['span_from_official_start_mins'] = (summary['last_leave'] - summary['effective_start']).dt.total_seconds() / 60
             summary['span_from_official_start_mins'] = summary['span_from_official_start_mins'].clip(lower=0).round(2)
@@ -185,6 +193,7 @@ if uploaded_files:
             
         if all_data:
             final_matrix = pd.concat(all_data, ignore_index=True)
+            master_raw_df = pd.concat(all_raw_data, ignore_index=True)
             
             cols = final_matrix.columns.tolist()
             if 'Workshop Date' in cols:
@@ -214,13 +223,79 @@ if uploaded_files:
             ax.set_xlabel("Minutes Actively Spent in Workshop")
             ax.set_ylabel("Number of Participants")
             st.pyplot(fig)
+
+            # ----------------- SECTION 3: PARTICIPANT GANTT CHART -----------------
+            st.divider()
+            st.subheader("Participant Attendance Timeline (Gantt Chart)")
+            st.markdown("Visualizes exact active session blocks for each participant (overlapping device sessions are merged; gaps indicate time away).")
+
+            available_dates = sorted(master_raw_df['Workshop Date'].unique())
+            gc1, gc2 = st.columns([1, 2])
+            with gc1:
+                selected_date = st.selectbox("Select Workshop Date", available_dates, key="gantt_date")
+            with gc2:
+                sort_option = st.selectbox(
+                    "Sort Participants By",
+                    ["First Join Time (Earliest First)", "Total Active Duration (Longest First)", "Alphabetical (A-Z)"],
+                    key="gantt_sort"
+                )
+
+            date_raw_df = master_raw_df[master_raw_df['Workshop Date'] == selected_date]
+            date_summary_df = final_matrix[final_matrix['Workshop Date'] == selected_date].copy()
+
+            if sort_option == "First Join Time (Earliest First)":
+                date_summary_df = date_summary_df.sort_values(by=['first_join', 'User Name'], ascending=[False, False])
+            elif sort_option == "Total Active Duration (Longest First)":
+                date_summary_df = date_summary_df.sort_values(by=['actual_duration_mins', 'User Name'], ascending=[True, False])
+            else:
+                date_summary_df = date_summary_df.sort_values(by='User Name', ascending=False)
+
+            ordered_users = date_summary_df[['User Name', 'User Email', 'actual_duration_mins']].values.tolist()
+
+            if ordered_users:
+                fig_height = max(4, len(ordered_users) * 0.35 + 1.5)
+                fig_gantt, ax_gantt = plt.subplots(figsize=(12, fig_height))
+
+                y_labels = []
+                for idx, (u_name, u_email, u_dur) in enumerate(ordered_users):
+                    user_sessions = date_raw_df[(date_raw_df['User Name'] == u_name) & (date_raw_df['User Email'] == u_email)]
+                    merged_blocks = get_merged_intervals(user_sessions)
+
+                    bars = []
+                    for start_dt, end_dt in merged_blocks:
+                        start_num = mdates.date2num(start_dt)
+                        width_num = mdates.date2num(end_dt) - start_num
+                        if width_num <= 0:
+                            width_num = 1 / (24 * 60)  # Minimum 1-minute sliver for visibility
+                        bars.append((start_num, width_num))
+
+                    ax_gantt.broken_barh(bars, (idx - 0.35, 0.7), facecolors='#2196F3', edgecolors='#0D47A1', linewidth=0.8)
+                    y_labels.append(f"{u_name} ({int(round(u_dur))}m)")
+
+                # Official start reference line
+                official_dt = pd.to_datetime(f"{selected_date} {official_start_time.strftime('%H:%M:%S')}")
+                ax_gantt.axvline(mdates.date2num(official_dt), color='#E53935', linestyle='--', linewidth=1.5, label=f"Official Start ({official_start_time.strftime('%H:%M')})")
+
+                ax_gantt.set_yticks(range(len(ordered_users)))
+                ax_gantt.set_yticklabels(y_labels, fontsize=9)
+                ax_gantt.set_ylim(-0.8, len(ordered_users) - 0.2)
+
+                ax_gantt.xaxis_date()
+                ax_gantt.xaxis.set_major_formatter(mdates.DateFormatter('%H:%M'))
+                fig_gantt.autofmt_xdate()
+
+                ax_gantt.set_xlabel("Time of Day")
+                ax_gantt.set_title(f"Participant Time Spent Timeline — {selected_date}")
+                ax_gantt.grid(axis='x', linestyle=':', alpha=0.6)
+                ax_gantt.legend(loc='upper right')
+
+                plt.tight_layout()
+                st.pyplot(fig_gantt)
             
-            # ----------------- SECTION 3: PRESENCE FILTER -----------------
+            # ----------------- SECTION 4: PRESENCE FILTER -----------------
             st.divider()
             st.subheader("Presence Filter: Who was there?")
             st.markdown("Find out which participants were actively logged in during a specific time window.")
-            
-            master_raw_df = pd.concat(all_raw_data, ignore_index=True)
             
             pc1, pc2, pc3 = st.columns(3)
             with pc1:
@@ -252,3 +327,4 @@ if uploaded_files:
             
     except Exception as e:
         st.error(f"Error processing files. Details: {e}")
+```[cite: 2]
