@@ -18,14 +18,21 @@ default_exclude_list = [
 ]
 default_exclude_str = "\n".join(default_exclude_list)
 
-col1, col2, col3, col4 = st.columns([1.2, 1.2, 1, 1.3])
+col1, col2, col3, col4, col5 = st.columns([1.2, 1.2, 0.9, 0.9, 1.3])
 with col1:
     uploaded_files = st.file_uploader("Upload Zoom Attendance Data", type=['csv', 'xlsx'], accept_multiple_files=True)
 with col2:
     uploaded_chat_files = st.file_uploader("Upload Zoom Chat File (Optional)", type=['txt', 'csv', 'xlsx'], accept_multiple_files=True)
 with col3:
-    official_start_time = st.time_input("Official Start Time (Applies to all)", value=time(10, 0))
+    official_start_time = st.time_input("Official Start Time", value=time(10, 0))
 with col4:
+    # Default pitch time: 2.5 hours after 10:00 AM -> 12:30 PM
+    pitch_start_time = st.time_input(
+        "Pitching Start Time",
+        value=time(12, 30),
+        help="Defaults to 12:30 PM (2.5 hours after 10:00 AM start). Participants who left before this time are moved to Early Dropouts."
+    )
+with col5:
     exclude_emails_input = st.text_area(
         "Emails to Exclude (comma or line separated)", 
         value=default_exclude_str,
@@ -147,7 +154,6 @@ def parse_zoom_chat_files(chat_files):
     if not records:
         return pd.DataFrame()
 
-    # Precompile whole-token regexes (case-insensitive) so BO1 does not double-count as BO
     kw_patterns = {
         kw: re.compile(rf'(?<![A-Za-z0-9]){re.escape(kw)}(?![A-Za-z0-9])', re.IGNORECASE)
         for kw in TARGET_KEYWORDS
@@ -159,7 +165,6 @@ def parse_zoom_chat_files(chat_files):
 
     rows = []
     for sender, msg in records:
-        # Strip out BO/AW/Leap tags and punctuation/whitespace to check if non-keyword text remains
         residual_text = any_kw_pattern.sub('', msg)
         residual_text = re.sub(r'[\s\.,\-:;!?\(\)\[\]/\\]+', '', residual_text)
         is_non_kw_msg = 1 if len(residual_text) > 0 else 0
@@ -368,18 +373,21 @@ if uploaded_files:
                 ).reset_index(drop=True)
                 st.dataframe(chat_sorted, use_container_width=True)
 
-            # ----------------- SECTION 1C: POTENTIAL PEOPLE TO CALL (RECOMMENDATION ENGINE) -----------------
+            # ----------------- SECTION 1C: POTENTIAL PEOPLE TO CALL (PITCH-ANCHORED ENGINE) -----------------
             st.divider()
             st.subheader("Recommended Leads to Call")
 
             date_end_map = master_raw_df.groupby('Workshop Date')['Leave Time'].max().to_dict()
 
-            def evaluate_attendance_criteria(row):
+            def evaluate_pitch_attendance(row):
                 w_date = row['Workshop Date']
                 w_end = date_end_map[w_date]
                 w_start = pd.to_datetime(f"{w_date} {official_start_time.strftime('%H:%M:%S')}")
-                official_workshop_mins = max((w_end - w_start).total_seconds() / 60.0, 1.0)
-                last_30_cutoff = w_end - timedelta(minutes=30)
+                pitch_dt = pd.to_datetime(f"{w_date} {pitch_start_time.strftime('%H:%M:%S')}")
+
+                # Core content window is from official start up to pitching start
+                pre_pitch_mins = max((pitch_dt - w_start).total_seconds() / 60.0, 1.0)
+                total_workshop_mins = max((w_end - w_start).total_seconds() / 60.0, 1.0)
 
                 user_sessions = master_raw_df[
                     (master_raw_df['Workshop Date'] == w_date) &
@@ -388,77 +396,127 @@ if uploaded_files:
                 ]
                 merged_blocks = get_merged_intervals(user_sessions)
 
-                present_last_30 = any(end_dt >= last_30_cutoff for _, end_dt in merged_blocks)
-                completion_pct = round(min((row['actual_duration_mins'] / official_workshop_mins) * 100.0, 100.0), 1)
+                # Was the participant present at or after pitching started?
+                stayed_for_pitch = any(end_dt >= pitch_dt for _, end_dt in merged_blocks)
+
+                # Calculate active minutes during the pitching phase (from pitch_dt onwards)
+                pitch_active_secs = 0.0
+                for s_dt, e_dt in merged_blocks:
+                    if e_dt > pitch_dt:
+                        overlap_start = max(s_dt, pitch_dt)
+                        pitch_active_secs += (e_dt - overlap_start).total_seconds()
+                pitch_active_mins = round(pitch_active_secs / 60.0, 1)
+
+                mins_before_pitch = round(max((pitch_dt - row['last_leave']).total_seconds() / 60.0, 0.0), 1)
+                completion_pct = round(min((row['actual_duration_mins'] / total_workshop_mins) * 100.0, 100.0), 1)
                 attended_complete = completion_pct >= 85.0
 
-                return pd.Series([present_last_30, attended_complete, completion_pct])
+                return pd.Series([stayed_for_pitch, pitch_active_mins, mins_before_pitch, attended_complete, completion_pct])
 
             leads_df = final_matrix.copy()
-            leads_df[['present_last_30_mins', 'attended_complete', 'completion_pct']] = leads_df.apply(
-                evaluate_attendance_criteria, axis=1
-            )
+            leads_df[[
+                'stayed_for_pitch',
+                'pitch_active_mins',
+                'mins_left_before_pitch',
+                'attended_complete',
+                'completion_pct'
+            ]] = leads_df.apply(evaluate_pitch_attendance, axis=1)
+
+            # Split into participants who stayed into pitching vs. those who dropped off before pitching started
+            pitch_audience_df = leads_df[leads_df['stayed_for_pitch']].copy()
+            pre_pitch_dropouts_df = leads_df[~leads_df['stayed_for_pitch']].copy()
+
+            pitch_str = pitch_start_time.strftime("%I:%M %p").lstrip("0")
 
             if has_chat_data:
                 st.markdown(
-                    "**Mode: Chat + Attendance Intelligence** — Prioritizes participants who responded with **Leap**, "
-                    "**BO / AW** prompts, sent general chat messages, stayed for the final 30 minutes, and completed the session."
+                    f"**Mode: Chat + Pitch Attendance Intelligence** — Qualified leads include only participants who stayed "
+                    f"into the **pitching window (at or after {pitch_str})**, ranked by **Leap**, **BO / AW** engagement, "
+                    f"general messages, and time spent during pitching."
                 )
 
-                leads_df['call_priority_score'] = (
-                    leads_df['Leap'] * 25
-                    + (leads_df['BO_Total'] + leads_df['AW_Total']) * 15
-                    + leads_df['other_messages'] * 5
-                    + leads_df['present_last_30_mins'].astype(int) * 20
-                    + (leads_df['completion_pct'] * 0.3)
+                pitch_audience_df['call_priority_score'] = (
+                    pitch_audience_df['Leap'] * 25
+                    + (pitch_audience_df['BO_Total'] + pitch_audience_df['AW_Total']) * 15
+                    + pitch_audience_df['other_messages'] * 5
+                    + (pitch_audience_df['pitch_active_mins'] * 0.5)
+                    + (pitch_audience_df['completion_pct'] * 0.3)
                 ).round(1)
 
                 def assign_tier_with_chat(r):
                     if r['Leap'] >= 1:
-                        return "Immediate Call (Replied 'Leap')"
-                    elif r['total_keyword_hits'] >= 2 and r['present_last_30_mins']:
-                        return "Hot Lead (High BO/AW + Stayed Till End)"
-                    elif (r['total_keyword_hits'] >= 1 or r['other_messages'] >= 2) and r['present_last_30_mins']:
-                        return "Warm Lead (Engaged in Chat + Stayed Till End)"
-                    elif r['attended_complete'] and r['present_last_30_mins']:
-                        return "Silent Finisher (Full Session + Last 30m)"
+                        return "Immediate Call (Replied 'Leap' During Pitch)"
+                    elif r['total_keyword_hits'] >= 2:
+                        return "Hot Lead (High BO/AW + Stayed for Pitch)"
                     elif r['total_keyword_hits'] >= 1 or r['other_messages'] >= 2:
-                        return "Follow-Up (Engaged Early, Left Early)"
+                        return "Warm Lead (Engaged in Chat + Stayed for Pitch)"
+                    elif r['attended_complete']:
+                        return "Silent Finisher (Full Session + Stayed for Pitch)"
                     else:
                         return "Low Priority"
 
-                leads_df['Call Priority'] = leads_df.apply(assign_tier_with_chat, axis=1)
-                recommended_calls = leads_df[leads_df['Call Priority'] != "Low Priority"].sort_values(
-                    by=['call_priority_score', 'actual_duration_mins'], ascending=[False, False]
+                pitch_audience_df['Call Priority'] = pitch_audience_df.apply(assign_tier_with_chat, axis=1)
+                recommended_calls = pitch_audience_df[pitch_audience_df['Call Priority'] != "Low Priority"].sort_values(
+                    by=['call_priority_score', 'pitch_active_mins', 'actual_duration_mins'], ascending=[False, False, False]
                 ).reset_index(drop=True)
 
                 rec_cols = [
                     'Call Priority', 'User Name', 'User Email', 'Workshop Date',
                     'Leap', 'total_keyword_hits', 'BO_Total', 'AW_Total', 'other_messages',
-                    'actual_duration_mins', 'completion_pct', 'present_last_30_mins'
+                    'pitch_active_mins', 'actual_duration_mins', 'completion_pct'
                 ]
-                st.write(f"**Identified {len(recommended_calls)} potential participants to call:**")
+                st.write(f"**Identified {len(recommended_calls)} qualified leads who stayed for pitching (after {pitch_str}):**")
                 st.dataframe(recommended_calls[rec_cols], use_container_width=True)
+
+                with st.expander(f"Early Dropouts — Left Before Pitching at {pitch_str} ({len(pre_pitch_dropouts_df)} participants)", expanded=False):
+                    st.markdown(f"Excluded from the main lead list because they left before pitching began at **{pitch_str}**.")
+                    if not pre_pitch_dropouts_df.empty:
+                        early_sorted = pre_pitch_dropouts_df.sort_values(
+                            by=['total_keyword_hits', 'other_messages', 'actual_duration_mins'],
+                            ascending=[False, False, False]
+                        ).reset_index(drop=True)
+                        early_cols = [
+                            'User Name', 'User Email', 'Workshop Date',
+                            'last_leave', 'mins_left_before_pitch', 'actual_duration_mins',
+                            'Leap', 'total_keyword_hits', 'other_messages'
+                        ]
+                        st.dataframe(early_sorted[early_cols], use_container_width=True)
+                    else:
+                        st.info(f"No participants left before {pitch_str}.")
 
             else:
                 st.markdown(
-                    "**Mode: Attendance-Only Fallback** *(No chat file uploaded)* — Recommends participants who "
-                    "**attended the complete workshop (≥85% of session duration)** AND **stayed through the last 30 minutes**."
+                    f"**Mode: Attendance-Only Fallback** *(No chat file uploaded)* — Recommends participants who "
+                    f"**attended the complete workshop (≥85% of session duration)** AND **stayed into the pitching window (after {pitch_str})**."
                 )
 
-                recommended_calls = leads_df[
-                    leads_df['attended_complete'] & leads_df['present_last_30_mins']
+                recommended_calls = pitch_audience_df[
+                    pitch_audience_df['attended_complete']
                 ].sort_values(
-                    by=['actual_duration_mins', 'completion_pct'], ascending=[False, False]
+                    by=['pitch_active_mins', 'actual_duration_mins'], ascending=[False, False]
                 ).reset_index(drop=True)
 
-                recommended_calls['Call Priority'] = "High Intent (Complete Workshop + Last 30 Mins)"
+                recommended_calls['Call Priority'] = f"High Intent (Complete Workshop + Stayed After {pitch_str})"
                 rec_cols = [
                     'Call Priority', 'User Name', 'User Email', 'Workshop Date',
-                    'actual_duration_mins', 'completion_pct', 'first_join', 'last_leave', 'present_last_30_mins'
+                    'pitch_active_mins', 'actual_duration_mins', 'completion_pct', 'first_join', 'last_leave'
                 ]
-                st.write(f"**Identified {len(recommended_calls)} participants who completed the workshop and stayed for the last 30 minutes:**")
+                st.write(f"**Identified {len(recommended_calls)} qualified leads who completed the workshop and stayed for pitching:**")
                 st.dataframe(recommended_calls[rec_cols], use_container_width=True)
+
+                with st.expander(f"Early Dropouts — Left Before Pitching at {pitch_str} ({len(pre_pitch_dropouts_df)} participants)", expanded=False):
+                    st.markdown(f"Excluded from the main lead list because they left before pitching began at **{pitch_str}**.")
+                    if not pre_pitch_dropouts_df.empty:
+                        early_sorted = pre_pitch_dropouts_df.sort_values(
+                            by=['actual_duration_mins'], ascending=False
+                        ).reset_index(drop=True)
+                        early_cols = [
+                            'User Name', 'User Email', 'Workshop Date',
+                            'first_join', 'last_leave', 'mins_left_before_pitch', 'actual_duration_mins'
+                        ]
+                        st.dataframe(early_sorted[early_cols], use_container_width=True)
+                    else:
+                        st.info(f"No participants left before {pitch_str}.")
             
             # ----------------- SECTION 2: HISTOGRAM -----------------
             st.divider()
@@ -507,7 +565,8 @@ if uploaded_files:
                     if min_dt >= max_dt:
                         max_dt = min_dt + timedelta(minutes=1)
 
-                    default_cutoff = datetime.combine(selected_date, time(11, 0))
+                    # Default slider position to Pitching Start Time if within range
+                    default_cutoff = datetime.combine(selected_date, pitch_start_time)
                     if default_cutoff < min_dt or default_cutoff > max_dt:
                         default_cutoff = min_dt + (max_dt - min_dt) / 2
 
@@ -595,6 +654,15 @@ if uploaded_files:
                         linestyle='--',
                         linewidth=1.5,
                         label=f"Official Start ({official_start_time.strftime('%H:%M')})"
+                    )
+
+                    pitch_line_dt = pd.to_datetime(f"{selected_date} {pitch_start_time.strftime('%H:%M:%S')}")
+                    ax_gantt.axvline(
+                        mdates.date2num(pitch_line_dt),
+                        color='#9C27B0',
+                        linestyle='-.',
+                        linewidth=1.5,
+                        label=f"Pitching Start ({pitch_start_time.strftime('%H:%M')})"
                     )
 
                     ax_gantt.axvline(
