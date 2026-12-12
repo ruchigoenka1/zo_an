@@ -30,7 +30,6 @@ with col2:
 with col3:
     official_start_time = st.time_input("Official Start Time", value=time(10, 0))
 with col4:
-    # Default pitch time: 2.5 hours after 10:00 AM -> 12:30 PM
     pitch_start_time = st.time_input(
         "Pitching Start Time",
         value=time(12, 30),
@@ -59,7 +58,7 @@ for kw in raw_kw_tokens:
         seen_kw_lower.add(kw.lower())
         TARGET_KEYWORDS.append(kw)
 
-# Identify which tracked keywords belong to BO, AW, Leap, or Custom groups
+# Identify keyword groups dynamically
 bo_kws = [k for k in TARGET_KEYWORDS if re.fullmatch(r'bo\d*', k, re.IGNORECASE)]
 aw_kws = [k for k in TARGET_KEYWORDS if re.fullmatch(r'aw\d*', k, re.IGNORECASE)]
 leap_kws = [k for k in TARGET_KEYWORDS if k.lower() == 'leap']
@@ -103,9 +102,6 @@ def calc_max_simultaneous(group_df):
 
 
 def get_merged_intervals(group_df):
-    """
-    Merges overlapping time intervals and returns a list of (start, end) tuples.
-    """
     intervals = group_df[['Join Time', 'Leave Time']].dropna().values.tolist()
     if not intervals:
         return []
@@ -126,10 +122,6 @@ def get_merged_intervals(group_df):
 
 
 def calc_actual_duration_merged(group_df):
-    """
-    Merges overlapping time intervals to calculate the true active duration 
-    without double-counting time if a user is logged in on multiple devices.
-    """
     merged = get_merged_intervals(group_df)
     if not merged:
         return 0
@@ -138,18 +130,11 @@ def calc_actual_duration_merged(group_df):
 
 
 def build_kw_regex(kw):
-    # Support multi-word phrases (flexible whitespace) with word/alphanumeric boundaries
     escaped = r'\s+'.join(re.escape(part) for part in kw.split())
     return re.compile(rf'(?<![A-Za-z0-9]){escaped}(?![A-Za-z0-9])', re.IGNORECASE)
 
 
 def parse_zoom_chat_files(chat_files, target_keywords, exclude_emails=None):
-    """
-    Parses Zoom .txt chat exports (both 'From Name :' and 'From Name To Recipient :' formats)
-    as well as structured .csv/.xlsx chat logs.
-    - Counts occurrences of all user-specified target_keywords per participant.
-    - Counts `other_messages`: messages that are NOT purely tracked keyword responses.
-    """
     records = []
     exclude_emails_set = set(exclude_emails or [])
     pattern_zoom_header = re.compile(
@@ -197,7 +182,6 @@ def parse_zoom_chat_files(chat_files, target_keywords, exclude_emails=None):
 
     kw_patterns = {kw: build_kw_regex(kw) for kw in target_keywords}
     if target_keywords:
-        # Sort longer phrases first so multi-word phrases match before partial sub-words
         sorted_kws = sorted(target_keywords, key=len, reverse=True)
         joined_patterns = '|'.join(r'\s+'.join(re.escape(p) for p in k.split()) for k in sorted_kws)
         any_kw_pattern = re.compile(
@@ -225,7 +209,6 @@ def parse_zoom_chat_files(chat_files, target_keywords, exclude_emails=None):
     agg_cols = ['other_messages'] + target_keywords
     chat_summary = chat_df.groupby('User Name', as_index=False)[agg_cols].sum()
 
-    # Compute dynamic group totals (always guaranteed to exist)
     active_bo = [k for k in target_keywords if re.fullmatch(r'bo\d*', k, re.IGNORECASE)]
     active_aw = [k for k in target_keywords if re.fullmatch(r'aw\d*', k, re.IGNORECASE)]
     active_leap = [k for k in target_keywords if k.lower() == 'leap']
@@ -233,7 +216,6 @@ def parse_zoom_chat_files(chat_files, target_keywords, exclude_emails=None):
 
     chat_summary['BO_Total'] = chat_summary[active_bo].sum(axis=1).astype(int) if active_bo else 0
     chat_summary['AW_Total'] = chat_summary[active_aw].sum(axis=1).astype(int) if active_aw else 0
-    chat_summary['Leap_Total'] = chat_summary[active_leap].sum(axis=1).astype(int) if active_leap else 0
     chat_summary['Custom_Keywords_Total'] = chat_summary[active_custom].sum(axis=1).astype(int) if active_custom else 0
     chat_summary['total_keyword_hits'] = chat_summary[target_keywords].sum(axis=1).astype(int) if target_keywords else 0
 
@@ -241,10 +223,6 @@ def parse_zoom_chat_files(chat_files, target_keywords, exclude_emails=None):
 
 
 def style_chart_transparent(fig, ax):
-    """
-    Matches chart background to the Streamlit page and adapts text/axis colors 
-    so charts remain readable in both Light and Dark themes.
-    """
     bg_color = st.get_option("theme.backgroundColor")
     text_color = st.get_option("theme.textColor")
     
@@ -402,7 +380,7 @@ if uploaded_files:
 
                 final_matrix = pd.merge(final_matrix, chat_merge, on='_merge_key', how='left').drop(columns=['_merge_key'])
                 chat_numeric_cols = [
-                    'other_messages', 'BO_Total', 'AW_Total', 'Leap_Total',
+                    'other_messages', 'BO_Total', 'AW_Total',
                     'Custom_Keywords_Total', 'total_keyword_hits'
                 ] + TARGET_KEYWORDS
                 for c in chat_numeric_cols:
@@ -451,10 +429,13 @@ if uploaded_files:
                     display_chat_cols.extend(custom_kws)
 
                 valid_display_cols = [c for c in display_chat_cols if c in chat_summary_df.columns]
-                sort_by_cols = [c for c in ['Leap_Total', 'total_keyword_hits', 'other_messages'] if c in chat_summary_df.columns]
-                chat_sorted = chat_summary_df[valid_display_cols].sort_values(
-                    by=sort_by_cols, ascending=[False] * len(sort_by_cols)
-                ).reset_index(drop=True)
+                sort_by_cols = [c for c in (leap_kws + ['total_keyword_hits', 'other_messages']) if c in chat_summary_df.columns]
+                if sort_by_cols:
+                    chat_sorted = chat_summary_df[valid_display_cols].sort_values(
+                        by=sort_by_cols, ascending=[False] * len(sort_by_cols)
+                    ).reset_index(drop=True)
+                else:
+                    chat_sorted = chat_summary_df[valid_display_cols].reset_index(drop=True)
                 st.dataframe(chat_sorted, use_container_width=True)
 
             # ----------------- SECTION 1C: POTENTIAL PEOPLE TO CALL (PITCH-ANCHORED ENGINE) -----------------
@@ -514,14 +495,16 @@ if uploaded_files:
                     f"general messages, and time spent during pitching."
                 )
 
-                leap_series = pitch_audience_df['Leap_Total'] if 'Leap_Total' in pitch_audience_df.columns else 0
+                active_leap_cols = [c for c in leap_kws if c in pitch_audience_df.columns]
+                leap_series = pitch_audience_df[active_leap_cols].sum(axis=1) if active_leap_cols else 0
                 bo_series = pitch_audience_df['BO_Total'] if 'BO_Total' in pitch_audience_df.columns else 0
                 aw_series = pitch_audience_df['AW_Total'] if 'AW_Total' in pitch_audience_df.columns else 0
                 custom_series = pitch_audience_df['Custom_Keywords_Total'] if 'Custom_Keywords_Total' in pitch_audience_df.columns else 0
                 other_series = pitch_audience_df['other_messages'] if 'other_messages' in pitch_audience_df.columns else 0
 
+                pitch_audience_df['_leap_hits'] = leap_series
                 pitch_audience_df['call_priority_score'] = (
-                    leap_series * 25
+                    pitch_audience_df['_leap_hits'] * 25
                     + (bo_series + aw_series + custom_series) * 15
                     + other_series * 5
                     + (pitch_audience_df['pitch_active_mins'] * 0.5)
@@ -529,7 +512,7 @@ if uploaded_files:
                 ).round(1)
 
                 def assign_tier_with_chat(r):
-                    if r.get('Leap_Total', 0) >= 1:
+                    if r.get('_leap_hits', 0) >= 1:
                         return "Immediate Call (Replied 'Leap' During Pitch)"
                     elif r.get('total_keyword_hits', 0) >= 2:
                         return "Hot Lead (High Keyword Hits + Stayed for Pitch)"
@@ -834,3 +817,4 @@ if uploaded_files:
             
     except Exception as e:
         st.error(f"Error processing files. Details: {e}")
+        st.exception(e)
