@@ -46,8 +46,8 @@ with col6:
     keywords_input = st.text_area(
         "Keywords to Track (comma/line separated)",
         value=default_keywords_str,
-        placeholder="BO, BO1, AW, Leap, Ready, Interested",
-        help="Case-insensitive whole-word matching in Zoom chat messages."
+        placeholder="BO, BO1, AW, Leap, WA, worth attending",
+        help="Case-insensitive whole-word/phrase matching in Zoom chat messages."
     )
 
 # Parse user-defined keywords (preserving order, removing duplicates case-insensitively)
@@ -137,6 +137,12 @@ def calc_actual_duration_merged(group_df):
     return total_seconds / 60.0
 
 
+def build_kw_regex(kw):
+    # Support multi-word phrases (flexible whitespace) with word/alphanumeric boundaries
+    escaped = r'\s+'.join(re.escape(part) for part in kw.split())
+    return re.compile(rf'(?<![A-Za-z0-9]){escaped}(?![A-Za-z0-9])', re.IGNORECASE)
+
+
 def parse_zoom_chat_files(chat_files, target_keywords, exclude_emails=None):
     """
     Parses Zoom .txt chat exports (both 'From Name :' and 'From Name To Recipient :' formats)
@@ -189,13 +195,13 @@ def parse_zoom_chat_files(chat_files, target_keywords, exclude_emails=None):
     if not records:
         return pd.DataFrame()
 
-    kw_patterns = {
-        kw: re.compile(rf'(?<![A-Za-z0-9]){re.escape(kw)}(?![A-Za-z0-9])', re.IGNORECASE)
-        for kw in target_keywords
-    }
+    kw_patterns = {kw: build_kw_regex(kw) for kw in target_keywords}
     if target_keywords:
+        # Sort longer phrases first so multi-word phrases match before partial sub-words
+        sorted_kws = sorted(target_keywords, key=len, reverse=True)
+        joined_patterns = '|'.join(r'\s+'.join(re.escape(p) for p in k.split()) for k in sorted_kws)
         any_kw_pattern = re.compile(
-            r'(?<![A-Za-z0-9])(?:' + '|'.join(re.escape(k) for k in target_keywords) + r')(?![A-Za-z0-9])',
+            rf'(?<![A-Za-z0-9])(?:{joined_patterns})(?![A-Za-z0-9])',
             re.IGNORECASE
         )
     else:
@@ -219,17 +225,17 @@ def parse_zoom_chat_files(chat_files, target_keywords, exclude_emails=None):
     agg_cols = ['other_messages'] + target_keywords
     chat_summary = chat_df.groupby('User Name', as_index=False)[agg_cols].sum()
 
-    # Compute dynamic group totals
+    # Compute dynamic group totals (always guaranteed to exist)
     active_bo = [k for k in target_keywords if re.fullmatch(r'bo\d*', k, re.IGNORECASE)]
     active_aw = [k for k in target_keywords if re.fullmatch(r'aw\d*', k, re.IGNORECASE)]
     active_leap = [k for k in target_keywords if k.lower() == 'leap']
     active_custom = [k for k in target_keywords if k not in active_bo + active_aw + active_leap]
 
-    chat_summary['BO_Total'] = chat_summary[active_bo].sum(axis=1) if active_bo else 0
-    chat_summary['AW_Total'] = chat_summary[active_aw].sum(axis=1) if active_aw else 0
-    chat_summary['Leap_Total'] = chat_summary[active_leap].sum(axis=1) if active_leap else 0
-    chat_summary['Custom_Keywords_Total'] = chat_summary[active_custom].sum(axis=1) if active_custom else 0
-    chat_summary['total_keyword_hits'] = chat_summary[target_keywords].sum(axis=1) if target_keywords else 0
+    chat_summary['BO_Total'] = chat_summary[active_bo].sum(axis=1).astype(int) if active_bo else 0
+    chat_summary['AW_Total'] = chat_summary[active_aw].sum(axis=1).astype(int) if active_aw else 0
+    chat_summary['Leap_Total'] = chat_summary[active_leap].sum(axis=1).astype(int) if active_leap else 0
+    chat_summary['Custom_Keywords_Total'] = chat_summary[active_custom].sum(axis=1).astype(int) if active_custom else 0
+    chat_summary['total_keyword_hits'] = chat_summary[target_keywords].sum(axis=1).astype(int) if target_keywords else 0
 
     return chat_summary
 
@@ -300,7 +306,6 @@ if uploaded_files:
                 
             if email_col and exclude_list:
                 excluded_mask = df['User Email'].isin(exclude_list)
-                # Capture the exact Zoom display names used by excluded email addresses
                 excluded_display_names.update(df.loc[excluded_mask, 'User Name'].dropna().unique())
                 df = df[~excluded_mask]
             
@@ -318,23 +323,19 @@ if uploaded_files:
             
             group_cols = ['User Name', 'User Email']
             
-            # Aggregate base limits
             summary = df.groupby(group_cols).agg(
                 first_join=('Join Time', 'min'),
                 last_leave=('Leave Time', 'max')
             ).reset_index()
             
-            # Merge overlapping intervals for True Actual Duration
             actual_dur_df = df.groupby(group_cols).apply(calc_actual_duration_merged).reset_index(name='actual_duration_mins')
             summary = pd.merge(summary, actual_dur_df, on=group_cols)
             
-            # Calculate peak device concurrency
             concurrency_df = df.groupby(group_cols).apply(calc_max_simultaneous).reset_index(name='max_simultaneous_logins')
             summary = pd.merge(summary, concurrency_df, on=group_cols)
             
             summary['Workshop Date'] = summary['first_join'].dt.date
             
-            # 1. Total span from first join
             summary['total_span_mins'] = (summary['last_leave'] - summary['first_join']).dt.total_seconds() / 60
             summary['time_away_mins'] = (summary['total_span_mins'] - summary['actual_duration_mins']).round(2).clip(lower=0)
             
@@ -342,7 +343,6 @@ if uploaded_files:
             time_str = official_start_time.strftime("%H:%M:%S")
             summary['official_start_dt'] = pd.to_datetime(date_str + " " + time_str)
             
-            # 2. Total span dynamically anchored for late vs early joiners
             summary['effective_start'] = summary[['first_join', 'official_start_dt']].max(axis=1)
             summary['span_from_official_start_mins'] = (summary['last_leave'] - summary['effective_start']).dt.total_seconds() / 60
             summary['span_from_official_start_mins'] = summary['span_from_official_start_mins'].clip(lower=0).round(2)
@@ -357,7 +357,6 @@ if uploaded_files:
                 
             summary['arrival_category'] = summary['minutes_late'].apply(categorize_arrival)
             
-            # Cleanup temp columns
             summary = summary.drop(columns=['official_start_dt', 'effective_start'])
             all_data.append(summary)
             
@@ -375,7 +374,6 @@ if uploaded_files:
                     exclude_emails=exclude_list
                 )
                 if not chat_summary_df.empty:
-                    # Combine actual display names mapped from excluded emails + email prefixes + team aliases
                     excluded_names = {"Team Ashutosh"} | excluded_display_names
                     if exclude_list:
                         for em in exclude_list:
@@ -385,7 +383,6 @@ if uploaded_files:
                             if alpha_prefix.strip():
                                 excluded_names.add(normalize_name(alpha_prefix))
 
-                    # Also remove Zoom parentheses aliases e.g. "Ashutosh Goenka (Host)"
                     def is_excluded_chat_sender(sender_name):
                         norm = normalize_name(sender_name)
                         base_name = normalize_name(re.sub(r'\s*\(.*?\)\s*', ' ', norm))
@@ -409,7 +406,9 @@ if uploaded_files:
                     'Custom_Keywords_Total', 'total_keyword_hits'
                 ] + TARGET_KEYWORDS
                 for c in chat_numeric_cols:
-                    if c in final_matrix.columns:
+                    if c not in final_matrix.columns:
+                        final_matrix[c] = 0
+                    else:
                         final_matrix[c] = final_matrix[c].fillna(0).astype(int)
             
             cols = final_matrix.columns.tolist()
@@ -451,8 +450,9 @@ if uploaded_files:
                     display_chat_cols.append('Custom_Keywords_Total')
                     display_chat_cols.extend(custom_kws)
 
+                valid_display_cols = [c for c in display_chat_cols if c in chat_summary_df.columns]
                 sort_by_cols = [c for c in ['Leap_Total', 'total_keyword_hits', 'other_messages'] if c in chat_summary_df.columns]
-                chat_sorted = chat_summary_df[display_chat_cols].sort_values(
+                chat_sorted = chat_summary_df[valid_display_cols].sort_values(
                     by=sort_by_cols, ascending=[False] * len(sort_by_cols)
                 ).reset_index(drop=True)
                 st.dataframe(chat_sorted, use_container_width=True)
@@ -514,20 +514,26 @@ if uploaded_files:
                     f"general messages, and time spent during pitching."
                 )
 
+                leap_series = pitch_audience_df['Leap_Total'] if 'Leap_Total' in pitch_audience_df.columns else 0
+                bo_series = pitch_audience_df['BO_Total'] if 'BO_Total' in pitch_audience_df.columns else 0
+                aw_series = pitch_audience_df['AW_Total'] if 'AW_Total' in pitch_audience_df.columns else 0
+                custom_series = pitch_audience_df['Custom_Keywords_Total'] if 'Custom_Keywords_Total' in pitch_audience_df.columns else 0
+                other_series = pitch_audience_df['other_messages'] if 'other_messages' in pitch_audience_df.columns else 0
+
                 pitch_audience_df['call_priority_score'] = (
-                    pitch_audience_df['Leap_Total'] * 25
-                    + (pitch_audience_df['BO_Total'] + pitch_audience_df['AW_Total'] + pitch_audience_df['Custom_Keywords_Total']) * 15
-                    + pitch_audience_df['other_messages'] * 5
+                    leap_series * 25
+                    + (bo_series + aw_series + custom_series) * 15
+                    + other_series * 5
                     + (pitch_audience_df['pitch_active_mins'] * 0.5)
                     + (pitch_audience_df['completion_pct'] * 0.3)
                 ).round(1)
 
                 def assign_tier_with_chat(r):
-                    if r['Leap_Total'] >= 1:
+                    if r.get('Leap_Total', 0) >= 1:
                         return "Immediate Call (Replied 'Leap' During Pitch)"
-                    elif r['total_keyword_hits'] >= 2:
+                    elif r.get('total_keyword_hits', 0) >= 2:
                         return "Hot Lead (High Keyword Hits + Stayed for Pitch)"
-                    elif r['total_keyword_hits'] >= 1 or r['other_messages'] >= 2:
+                    elif r.get('total_keyword_hits', 0) >= 1 or r.get('other_messages', 0) >= 2:
                         return "Warm Lead (Engaged in Chat + Stayed for Pitch)"
                     elif r['attended_complete']:
                         return "Silent Finisher (Full Session + Stayed for Pitch)"
@@ -552,8 +558,9 @@ if uploaded_files:
                     rec_cols.extend(custom_kws)
                 rec_cols.extend(['other_messages', 'pitch_active_mins', 'actual_duration_mins', 'completion_pct'])
 
+                valid_rec_cols = [c for c in rec_cols if c in recommended_calls.columns]
                 st.write(f"**Identified {len(recommended_calls)} qualified leads who stayed for pitching (after {pitch_str}):**")
-                st.dataframe(recommended_calls[rec_cols], use_container_width=True)
+                st.dataframe(recommended_calls[valid_rec_cols], use_container_width=True)
 
                 with st.expander(f"Early Dropouts — Left Before Pitching at {pitch_str} ({len(pre_pitch_dropouts_df)} participants)", expanded=False):
                     st.markdown(f"Excluded from the main lead list because they left before pitching began at **{pitch_str}**.")
@@ -569,7 +576,8 @@ if uploaded_files:
                         if leap_kws:
                             early_cols.extend(leap_kws)
                         early_cols.extend(['total_keyword_hits', 'other_messages'])
-                        st.dataframe(early_sorted[early_cols], use_container_width=True)
+                        valid_early_cols = [c for c in early_cols if c in early_sorted.columns]
+                        st.dataframe(early_sorted[valid_early_cols], use_container_width=True)
                     else:
                         st.info(f"No participants left before {pitch_str}.")
 
