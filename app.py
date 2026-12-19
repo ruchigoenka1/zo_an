@@ -137,8 +137,18 @@ def build_kw_regex(kw):
 def parse_zoom_chat_files(chat_files, target_keywords, exclude_emails=None):
     records = []
     exclude_emails_set = set(exclude_emails or [])
-    pattern_zoom_header = re.compile(
-        r'^\s*(?:\d{4}-\d{2}-\d{2}\s+)?\d{1,2}:\d{2}(?::\d{2})?\s*(?:AM|PM)?\s+From\s+(.+?)(?:\s+To\s+.+?)?\s*:(.*)$',
+
+    # Format 1: Local Zoom chat ("09:55:02\t From Name : msg" or "From Name  To  All Panelists : msg")
+    pattern_from_format = re.compile(
+        r'^\s*(?:\d{4}-\d{2}-\d{2}\s+)?\d{1,2}:\d{2}(?::\d{2})?\s*(?:AM|PM)?\s+'
+        r'From\s+(.+?)(?:\s+To\s+.+?)?\s*:(.*)$',
+        re.IGNORECASE
+    )
+
+    # Format 2: Cloud Recording Zoom chat ("00:11:59\tName:\tmsg")
+    pattern_tab_format = re.compile(
+        r'^\s*(?:\d{4}-\d{2}-\d{2}\s+)?\d{1,2}:\d{2}(?::\d{2})?\s*(?:AM|PM)?\t+'
+        r'([^\t:]+?)\s*:\t+(.*)$',
         re.IGNORECASE
     )
 
@@ -150,7 +160,7 @@ def parse_zoom_chat_files(chat_files, target_keywords, exclude_emails=None):
             current_msg_parts = []
 
             for line in raw_text.splitlines():
-                m = pattern_zoom_header.match(line)
+                m = pattern_from_format.match(line) or pattern_tab_format.match(line)
                 if m:
                     if current_sender is not None:
                         records.append((current_sender, " ".join(current_msg_parts).strip()))
@@ -818,3 +828,4 @@ if uploaded_files:
     except Exception as e:
         st.error(f"Error processing files. Details: {e}")
         st.exception(e)
+```[cite: 1]
