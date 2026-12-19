@@ -828,4 +828,3 @@ if uploaded_files:
     except Exception as e:
         st.error(f"Error processing files. Details: {e}")
         st.exception(e)
-```[cite: 1]
